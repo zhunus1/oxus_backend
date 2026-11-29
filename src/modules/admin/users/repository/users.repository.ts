@@ -36,6 +36,7 @@ export class UsersRepository {
         email: data.email,
         organisationId: data.organisationId,
         password: data.password,
+        avatarUrl: data.avatarUrl,
       },
       where: { id: id },
     });

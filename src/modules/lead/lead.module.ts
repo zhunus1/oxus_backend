@@ -7,6 +7,7 @@ import { ManualLeadV2Service } from "./service/manual-lead-v2.service";
 import { CalculatorQuestionnaireService } from "./service/calculator-questionnaire.service";
 import { PublicLeadAccessController } from "./api/public-lead-access.controller";
 import { ExpertLeadController } from "./api/expert-lead.controller";
+import { ExpertTaskController } from "./api/expert-task.controller";
 import { SalesV2Controller } from "./api/sales-v2.controller";
 import { Module } from "@nestjs/common";
 import { PrismaModule } from "src/database/prisma.module";
@@ -18,6 +19,11 @@ import { BullModule } from "@nestjs/bullmq";
 import { ThrottlerModule } from "@nestjs/throttler";
 import { PublicLeadController } from "./api/public-lead.controller";
 import { SalesLeadController } from "./api/sales-lead.controller";
+import { SalesPrepaymentController } from "./api/sales-prepayment.controller";
+import { SalesHandoffController } from "./api/sales-handoff.controller";
+import { SalesHandoffService } from "./service/sales-handoff.service";
+import { SalesMigrationReviewController } from "./api/sales-migration-review.controller";
+import { SalesMigrationReviewService } from "./service/sales-migration-review.service";
 import { ExpertLeadCallController } from "./api/expert-lead-call.controller";
 import { NotificationController } from "./api/notification.controller";
 import { LeadIngestionRepository } from "./repository/lead-ingestion.repository";
@@ -53,11 +59,15 @@ import { LEAD_CALL_NOTIFICATION_QUEUE, LeadCallNotificationService, LeadCallNoti
   ],
   controllers: [
     SalesV2Controller,
+    ExpertTaskController,
     ExpertLeadController,
     PublicLeadAccessController,
     LeadController,
     PublicLeadController,
     SalesLeadController,
+    SalesPrepaymentController,
+    SalesHandoffController,
+    SalesMigrationReviewController,
     ExpertLeadCallController,
     NotificationController,
   ],
@@ -72,6 +82,8 @@ import { LEAD_CALL_NOTIFICATION_QUEUE, LeadCallNotificationService, LeadCallNoti
     LegacyContactFormAdapter,
     ExpressAdapter,
     SalesLeadService,
+    SalesHandoffService,
+    SalesMigrationReviewService,
     LeadExpertCallService,
     CalculatorQuestionnaireService,
     ManualLeadV2Service,

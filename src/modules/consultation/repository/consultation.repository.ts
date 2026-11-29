@@ -1,9 +1,10 @@
 import { ConsultationActor, consultationScope } from "../domain/consultation-access";
 import { leadTransaction } from "src/modules/lead/domain/lead-transaction";
+import { overlappingLeadCalls } from "src/modules/lead/domain/lead-call-reservation";
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "src/database/prisma.service";
 import { CreateConsultationDto } from "../api/dto/create-consultation.dto";
-import { Consultation, ConsultationStatus, LeadExpertCallStatus, MeetingStatus, Prisma } from "generated/prisma/client";
+import { Consultation, ConsultationStatus, MeetingStatus, Prisma } from "generated/prisma/client";
 import { UpdateConsultationDto } from "../api/dto/update-consultation.dto";
 import { ConsultationQueryDto } from "../api/dto/consultation-query.dto";
 import { v4 as uuidv4 } from "uuid";
@@ -316,7 +317,7 @@ export class ConsultationRepository {
     });
     if (consultation) return true;
     return !!(await tx.leadExpertCall.findFirst({
-      where: { expertUserId, status: { in: [LeadExpertCallStatus.REQUESTED, LeadExpertCallStatus.CONFIRMED] }, startTime: { lt: endTime }, endTime: { gt: startTime } },
+      where: { expertUserId, ...overlappingLeadCalls(startTime, endTime) },
       select: { id: true },
     }));
   }

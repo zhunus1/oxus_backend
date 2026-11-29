@@ -11,6 +11,7 @@ import { commercialTerms, pastPaymentDate } from "src/modules/contract/domain/ma
 import { normalizePhoneNumber } from "../domain/phone-number";
 import { leadTransaction } from "../domain/lead-transaction";
 import { leadStatusUpdate } from "../domain/lead-status";
+import { cancelConsultationWork } from "../domain/consultation-tasks";
 import { assertContractAccess, contractActor } from "src/modules/contract/domain/contract-access";
 import { lockStudentWithoutContract } from "src/modules/contract/domain/contract-creation";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
@@ -78,6 +79,12 @@ export class LeadContractService {
         data: { status: "COMPLETED", outcome: "CONTRACT", completedAt: new Date(), questionnaire: lead.expertQuestionnaire ?? Prisma.JsonNull },
       });
       await tx.meeting.updateMany({ where: { id: { in: calls.flatMap(c => (c.meetingId ? [c.meetingId] : [])) } }, data: { status: "COMPLETED" } });
+      await cancelConsultationWork(
+        tx,
+        leadId,
+        calls.map(call => call.id),
+        new Date(),
+      );
       await tx.leadCallback.updateMany({ where: { leadId, status: "SCHEDULED" }, data: { status: "CANCELLED", cancelledAt: new Date() } });
       await tx.notificationLog.updateMany({ where: { leadId, status: "PENDING" }, data: { status: "CANCELLED" } });
       const updated = await tx.lead.update({ where: { id: leadId }, data: { ...leadStatusUpdate(lead.status, "CONTRACT_PENDING"), callbackReason: null } });

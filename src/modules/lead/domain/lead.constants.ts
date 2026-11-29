@@ -1,13 +1,39 @@
+import type { LeadContactChannel } from "generated/prisma/client";
+
 export const LEAD_SOURCE = {
   LEGACY_CONTACT_FORM: "legacy-contact-form",
   LANDING_CALCULATOR: "landing-calculator",
   OFFICE_MANUAL: "office-manual",
   EXPRESS: "express",
+  WHATSAPP: "whatsapp",
+  PHONE_CALL: "phone-call",
+  SCHOOL_BASE: "school-base",
 } as const;
+
+export const SALES_MANUAL_LEAD_SOURCES = [LEAD_SOURCE.OFFICE_MANUAL, LEAD_SOURCE.WHATSAPP, LEAD_SOURCE.PHONE_CALL, LEAD_SOURCE.SCHOOL_BASE] as const;
+
+export const SALES_CONTACT_CHANNEL_NAMES = {
+  PHONE: "Звонок",
+  WHATSAPP: "WhatsApp",
+  EMAIL: "Электронная почта",
+  IN_PERSON: "Лично",
+  OTHER: "Другое",
+} satisfies Record<LeadContactChannel, string>;
+
+export const REPEAT_INQUIRY_SCHEMA_VERSION = "office-manual-repeat-v1";
+export const SALES_OFFICE_CODES = ["almaty", "shymkent"] as const;
+
+export const PRIMARY_LEAD_SUBMISSIONS = { OR: [{ schemaVersion: null }, { schemaVersion: { not: REPEAT_INQUIRY_SCHEMA_VERSION } }] };
 
 export const LEAD_ACTIVITY = {
   CREATED: "LEAD_CREATED",
+  DETAILS_UPDATED: "LEAD_DETAILS_UPDATED",
   ACCEPTED: "LEAD_ACCEPTED",
+  SALES_STAGE_CHANGED: "LEAD_SALES_STAGE_CHANGED",
+  REPEAT_INQUIRY: "LEAD_REPEAT_INQUIRY",
+  TASK_CREATED: "LEAD_TASK_CREATED",
+  TASK_UPDATED: "LEAD_TASK_UPDATED",
+  TASK_DELETED: "LEAD_TASK_DELETED",
   CALLBACK_SCHEDULED: "CALLBACK_SCHEDULED",
   CALLBACK_UPDATED: "CALLBACK_UPDATED",
   EXPERT_CALL_REQUESTED: "EXPERT_CALL_REQUESTED",
@@ -23,12 +49,16 @@ export const LEAD_PERMISSION = {
   CREATE: "SALES_LEADS_CREATE",
   ACCEPT: "SALES_LEADS_ACCEPT",
   MANAGE_OWN: "SALES_LEADS_MANAGE_OWN",
+  CONFIRM_PREPAYMENT: "SALES_LEADS_CONFIRM_PREPAYMENT",
+  APPROVE_SUPPORT_HANDOFF: "SALES_LEADS_APPROVE_SUPPORT_HANDOFF",
+  REVIEW_MIGRATION: "SALES_LEADS_REVIEW_MIGRATION",
   READ_EXPERT_SLOTS: "SALES_EXPERTS_READ_SLOTS",
   READ_NOTIFICATIONS: "SALES_NOTIFICATIONS_READ",
   RESPOND_EXPERT_CALL: "EXPERT_LEAD_CALLS_RESPOND",
 } as const;
 
 export const SALES_MANAGER_ROLE = "SALES_MANAGER";
+export const SALES_DIRECTOR_ROLE = "SALES_DIRECTOR";
 
 // Keep this below Express' default 100 KiB JSON parser limit so callers receive
 // our domain error before the framework rejects the request body.

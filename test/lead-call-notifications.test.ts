@@ -11,6 +11,7 @@ const built = createRequire(resolve(process.cwd(), "package.json"));
 const { PrismaService } = built("./dist/src/database/prisma.service.js");
 const { LeadExpertCallService } = built("./dist/src/modules/lead/service/lead-expert-call.service.js");
 const { LeadCallNotificationService } = built("./dist/src/modules/lead/service/lead-call-notification.service.js");
+const { LeadNotificationProcessor } = built("./dist/src/modules/lead/service/lead-notification.processor.js");
 const { scheduleLeadCallNotifications } = built("./dist/src/modules/lead/domain/lead-call-notifications.js");
 const databaseUrl = new URL(process.env.DATABASE_URL ?? "");
 assert(["localhost", "127.0.0.1"].includes(databaseUrl.hostname) && databaseUrl.pathname.endsWith("_test"), "Use a disposable local *_test database");
@@ -90,6 +91,25 @@ test("a transaction rollback leaves no scheduled email", async () => {
     }),
   );
   assert.equal(await prisma.notificationLog.count({ where: { leadId: f.lead.id, channel: "EMAIL", status: "PENDING" } }), 2);
+});
+
+test("in-app confirmation reminders deliver once and skip a completed task", async () => {
+  const f = await book();
+  const where = { leadId: f.lead.id, type: "LEAD_CONSULTATION_CONFIRMATION_REMINDER" };
+  const reminders = await prisma.notificationLog.findMany({ where, orderBy: { scheduledFor: "asc" } });
+  assert.equal(reminders.length, 2);
+  const [open, completed] = reminders;
+  await prisma.notificationLog.updateMany({ where, data: { scheduledFor: new Date(Date.now() - 1000) } });
+  await prisma.leadTask.update({ where: { leadId_automationKey: { leadId: f.lead.id, automationKey: completed.metadata.automationKey } }, data: { completedAt: new Date() } });
+  const emitted: number[] = [];
+  const processor = new LeadNotificationProcessor(prisma, { emitNotification: (_userId, notification) => emitted.push(notification.id) });
+  const deliver = (notificationId: number) => processor.process({ data: { notificationId } });
+  await Promise.all([deliver(open.id), deliver(open.id), deliver(completed.id)]);
+  assert.deepEqual(emitted, [open.id]);
+  assert.deepEqual(
+    (await prisma.notificationLog.findMany({ where, orderBy: { id: "asc" } })).map(row => row.status),
+    ["SENT", "CANCELLED"],
+  );
 });
 
 test("reminders wait for their due time and for confirmation, including a late confirmation", async () => {

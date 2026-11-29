@@ -254,7 +254,7 @@ test("blocking through HTTP revokes Sales sockets on both servers and prevents r
   await request(app.getHttpServer()).patch(`/admin/users/${target.id}/block`).set("Authorization", auth(admin)).send({}).expect(200);
   await within(disconnected);
   assert(unaffected.socket.connected);
-  gateways[0].emitLeadCreated({ id: 987, phone: "+77770000000" });
+  gateways[0].emitLeadCreated({ id: 987 });
   await until(async () => unaffected.packets.some(packet => packet.includes('"id":987')));
   assert(!a.packets.some(packet => packet.includes('"id":987')));
   assert(!b.packets.some(packet => packet.includes('"id":987')));
@@ -381,7 +381,7 @@ test("mail-intent failure rolls back the expert signature", async () => {
   assert.equal((await emailRows(contract.id)).length, 0);
 });
 
-test("signed PDF retries independently for each recipient without granting benefits again", async () => {
+test("signed PDF retries independently for each recipient with support still pending", async () => {
   const { contract, student } = await fixture();
   await repo.expertSign(contract.id, expert);
   await repo.studentSign(contract.id, { clientFullName: "Client", studentName: "Student", clientIin: "000000000000", clientAddress: "Test", clientPhone: "+77770000000" });
@@ -391,7 +391,9 @@ test("signed PDF retries independently for each recipient without granting benef
   assert.equal(copies.length, 2);
   await notifications.deliver(ready.id);
   assert.equal((await prisma.notificationLog.findUniqueOrThrow({ where: { id: ready.id } })).status, "CANCELLED");
-  const benefits = await prisma.studentPackage.findFirstOrThrow({ where: { studentId: student.id } });
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: student.id } }), 0);
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { contractId: contract.id } })).status, "CONTRACT_PENDING");
+  assert.equal(await repo.markPaidForStudent(student.id), 0);
   failPdf = true;
   await assert.rejects(notifications.deliver(copies[0].id), /PDF outage/);
   failPdf = false;
@@ -404,7 +406,7 @@ test("signed PDF retries independently for each recipient without granting benef
   await notifications.deliver(copies[1].id);
   await notifications.deliver(copies[0].id);
   assert.equal(sent.filter(email => email === student.email).length, 1);
-  assert.equal((await prisma.studentPackage.findUniqueOrThrow({ where: { id: benefits.id } })).totalSlots, benefits.totalSlots);
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: student.id } }), 0);
 });
 
 test("concurrent legacy signatures do not create duplicate delivery intents", async () => {

@@ -1,5 +1,6 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
-import { ApiOperation, ApiTags } from "@nestjs/swagger";
+import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
+import { ApiConflictResponse, ApiNotFoundResponse, ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
+import { LeadContactChannel } from "generated/prisma/enums";
 import type { UserRequest } from "src/modules/admin/auth/api/dtos/user-request";
 import { JwtAuthGuard } from "src/modules/admin/auth/rbac/auth.guard";
 import { Permissions } from "src/modules/admin/auth/rbac/permissions.decorator";
@@ -10,12 +11,16 @@ import { SalesLeadService } from "../service/sales-lead.service";
 import { CreateLeadCallbackDto } from "./dto/sales/create-lead-callback.dto";
 import { CreateManualLeadDto } from "./dto/sales/create-manual-lead.dto";
 import { RejectLeadDto } from "./dto/sales/reject-lead.dto";
-import { SalesLeadQueryDto } from "./dto/sales/sales-lead-query.dto";
+import { SalesLeadFiltersDto, SalesLeadQueryDto } from "./dto/sales/sales-lead-query.dto";
 import { UpdateLeadCallbackDto } from "./dto/sales/update-lead-callback.dto";
+import { UpdateSalesLeadDto } from "./dto/sales/update-sales-lead.dto";
 import { CreateLeadExpertCallDto } from "./dto/sales/create-lead-expert-call.dto";
 import { LeadExpertCallService } from "../service/lead-expert-call.service";
 import { SalesExpertQueryDto } from "./dto/sales/sales-expert-query.dto";
 import { UpdateLeadExpertCallDto } from "./dto/sales/update-lead-expert-call.dto";
+import { CreateSalesTaskDto, SalesTasksQueryDto, UpdateSalesTaskDto } from "./dto/sales/sales-task.dto";
+import { ChangeSalesStageDto } from "./dto/sales/change-sales-stage.dto";
+import { AcceptSalesOfferDto } from "./dto/sales/accept-sales-offer.dto";
 
 @ApiTags("Sales Leads")
 @UseGuards(JwtAuthGuard, RolesGuard)
@@ -31,10 +36,25 @@ export class SalesLeadController {
   @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
   @ApiOperation({
     summary: "List leads visible to the current Sales Manager",
-    description: "Each lead includes city from its latest questionnaire submission, or null when no city was provided.",
+    description:
+      "Filter by salesStage for a Kanban column and by city, branchCode or contactChannel for owned deals. Open migration reviews stay out of Kanban and the shared queue. Owned leads include profile fields, assignedSalesManager.avatarUrl (nullable), the earliest open task and task progress. Unassigned leads return only id, status, salesStage, title and createdAt.",
   })
   list(@Req() req: UserRequest, @Query() query: SalesLeadQueryDto) {
     return this.service.list(req.user.id, query);
+  }
+
+  @Get("tasks")
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({ summary: "List the manager's tasks and their deals in deadline order" })
+  tasks(@Req() req: UserRequest, @Query() query: SalesTasksQueryDto) {
+    return this.service.tasks(req.user.id, query);
+  }
+
+  @Get("leads/cities")
+  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @ApiOperation({ summary: "Count owned leads by student city using the list filters, before pagination" })
+  cities(@Req() req: UserRequest, @Query() query: SalesLeadFiltersDto) {
+    return this.service.cities(req.user.id, query);
   }
 
   @Get("leads/summary")
@@ -45,8 +65,22 @@ export class SalesLeadController {
 
   @Get("lead-sources")
   @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @ApiOperation({ summary: "List enabled original lead sources for the source filter" })
   sources() {
     return this.service.sources();
+  }
+
+  @Get("lead-channels")
+  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @ApiOperation({ summary: "List contact channels for deal editing and filtering" })
+  @ApiOkResponse({
+    schema: {
+      type: "array",
+      items: { type: "object", required: ["code", "name"], properties: { code: { type: "string", enum: Object.values(LeadContactChannel) }, name: { type: "string" } } },
+    },
+  })
+  channels() {
+    return this.service.channels();
   }
 
   @Get("experts")
@@ -69,9 +103,58 @@ export class SalesLeadController {
     return this.service.detail(req.user.id, id);
   }
 
+  @Patch("leads/:id")
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({ summary: "Update an owned lead's working details and record the changes in its activity history" })
+  updateDetails(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: UpdateSalesLeadDto) {
+    return this.service.updateDetails(req.user.id, id, dto);
+  }
+
+  @Patch("leads/:id/stage")
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({
+    summary: "Move an owned deal to a validated commercial stage",
+    description: "Returns the current card when the target stage is already set. A stale expectedStage or unmet condition returns HTTP 409.",
+  })
+  @ApiConflictResponse({ description: "The previous stage no longer matches, or the target stage requirements are not met." })
+  @ApiNotFoundResponse({ description: "No active deal owned by the current manager has this ID." })
+  changeStage(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: ChangeSalesStageDto) {
+    return this.service.changeStage(req.user.id, id, dto);
+  }
+
+  @Post("leads/:id/offer/accept")
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({ summary: "Record the offer agreed with the family and move the deal to POTENTIAL_CLIENT" })
+  acceptOffer(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: AcceptSalesOfferDto) {
+    return this.service.acceptOffer(req.user.id, id, dto);
+  }
+
+  @Post("leads/:id/tasks")
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({ summary: "Create a manual task on an owned deal" })
+  createTask(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: CreateSalesTaskDto) {
+    return this.service.createTask(req.user.id, id, dto);
+  }
+
+  @Patch("leads/:id/tasks/:taskId")
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({ summary: "Edit a manual task or change its completion", description: "Automatic tasks only support completion changes." })
+  updateTask(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Param("taskId", ParseIntPipe) taskId: number, @Body() dto: UpdateSalesTaskDto) {
+    return this.service.updateTask(req.user.id, id, taskId, dto);
+  }
+
+  @Delete("leads/:id/tasks/:taskId")
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @ApiOperation({ summary: "Delete a manual task on an owned deal" })
+  removeTask(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Param("taskId", ParseIntPipe) taskId: number) {
+    return this.service.removeTask(req.user.id, id, taskId);
+  }
+
   @Post("leads/:id/accept")
   @Permissions(LEAD_PERMISSION.ACCEPT)
   @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: "Claim a lead, move it to ASSIGNED and create its first contact task" })
   accept(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {
     return this.service.accept(req.user.id, id);
   }

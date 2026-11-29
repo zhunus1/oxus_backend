@@ -5,6 +5,8 @@ import { ExpertLeadFiltersDto, ExpertLeadQueryDto } from "../api/dto/sales/exper
 import { ExpertFollowUpDto, ExpertQuestionnaireDto } from "../api/dto/sales/sales-v2.dto";
 import { leadTransaction } from "../domain/lead-transaction";
 import { leadStatusUpdate } from "../domain/lead-status";
+import { consultationOutcomeStage } from "../domain/sales-stage-transition";
+import { cancelConsultationWork, completeConsultationWork } from "../domain/consultation-tasks";
 import { assertContractAccess } from "src/modules/contract/domain/contract-access";
 import { salesLeadDetailInclude, salesLeadListInclude } from "../repository/sales-lead.repository";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
@@ -17,6 +19,7 @@ const tabStatuses: Record<ExpertLeadQueryDto["tab"], LeadStatus[]> = {
   CONTRACTS: ["CONTRACT_PENDING", "CONVERTED"],
   ARCHIVE: ["REJECTED", "NEW"],
 };
+const signedPendingLead = { status: "CONTRACT_PENDING", contract: { status: { in: ["SIGNED", "PAID"] } } } satisfies Prisma.LeadWhereInput;
 /** Handles assigned Expert cards, consultation outcomes, and incremental questionnaire snapshots. */
 @Injectable()
 export class ExpertLeadService {
@@ -27,7 +30,11 @@ export class ExpertLeadService {
 
   /** Paginates the expert assigned leads by workflow tab without exposing other experts cards. */
   async list(expertId: number, query: ExpertLeadQueryDto) {
-    const where = { ...this.filters(expertId, query), status: { in: tabStatuses[query.tab] } };
+    const tabFilter: Prisma.LeadWhereInput =
+      query.tab === "SIGNED"
+        ? { OR: [{ status: "CONVERTED" }, signedPendingLead] }
+        : { status: { in: tabStatuses[query.tab] }, ...(query.tab === "SIGNING" ? { NOT: signedPendingLead } : {}) };
+    const where = { ...this.filters(expertId, query), AND: [tabFilter] };
     const [data, total] = await Promise.all([
       this.prisma.lead.findMany({
         where,
@@ -61,10 +68,21 @@ export class ExpertLeadService {
 
   /** Aggregates assigned lead statuses into the Expert tab counters. */
   async summary(expertId: number, query: ExpertLeadFiltersDto = {}) {
-    const groups = await this.prisma.lead.groupBy({ by: ["status"], where: this.filters(expertId, query), _count: { _all: true } });
-    return Object.fromEntries(
+    const where = this.filters(expertId, query);
+    const { groups, awaitingHandoff } = await this.prisma.$transaction(
+      async tx => {
+        const groups = await tx.lead.groupBy({ by: ["status"], where, _count: { _all: true } });
+        const awaitingHandoff = await tx.lead.count({ where: { ...where, AND: [signedPendingLead] } });
+        return { groups, awaitingHandoff };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
+    const counts = Object.fromEntries(
       Object.entries(tabStatuses).map(([tab, statuses]) => [tab, groups.filter(g => statuses.includes(g.status)).reduce((sum, g) => sum + g._count._all, 0)]),
     );
+    counts.SIGNING -= awaitingHandoff;
+    counts.SIGNED += awaitingHandoff;
+    return counts;
   }
 
   /** Loads an assigned card with its questionnaire, consultation history, and contract summary. */
@@ -87,6 +105,8 @@ export class ExpertLeadService {
             paymentType: true,
             installmentCount: true,
             manualConfirmedAt: true,
+            supportStartedAt: true,
+            supportApprovedByUserId: true,
             studentSignedAt: true,
             scanFileKey: true,
             partyDetails: true,
@@ -139,21 +159,30 @@ export class ExpertLeadService {
       if (!["CALL_SCHEDULED", "OFFICE_INVITED"].includes(lead.status)) throw new ConflictException("Lead is not awaiting a consultation outcome");
       const call = await tx.leadExpertCall.findFirst({ where: { leadId, expertUserId: expertId, status: { in: ["REQUESTED", "CONFIRMED"] } }, orderBy: { createdAt: "desc" } });
       if (!call) throw new ConflictException("No active consultation");
-      if (dto.reason !== "RESCHEDULED" && call.startTime > new Date()) throw new ConflictException("Consultation has not started yet");
+      const completedAt = new Date();
+      if (dto.reason !== "RESCHEDULED" && call.startTime > completedAt) throw new ConflictException("Consultation has not started yet");
       if (dto.reason === "FOLLOW_UP" && call.status !== "CONFIRMED") throw new ConflictException("Confirm the consultation before recording its outcome");
+      const nextActionAt = dto.nextActionAt ? new Date(dto.nextActionAt) : undefined;
+      if (nextActionAt && (dto.reason !== "FOLLOW_UP" || !(nextActionAt > completedAt)))
+        throw new BadRequestException("A scheduled next action requires a held consultation and a future time");
       await tx.leadExpertCall.update({
         where: { id: call.id },
         data: {
           status: "COMPLETED",
-          completedAt: new Date(),
+          completedAt,
           outcome: dto.reason,
           responseComment: dto.comment?.trim(),
           questionnaire: lead.expertQuestionnaire ?? Prisma.JsonNull,
         },
       });
-      if (call.meetingId) await tx.meeting.update({ where: { id: call.meetingId }, data: { status: "COMPLETED" } });
+      if (call.meetingId) await tx.meeting.update({ where: { id: call.meetingId }, data: { status: dto.reason === "FOLLOW_UP" ? "COMPLETED" : "CANCELLED" } });
+      if (dto.reason === "FOLLOW_UP") await completeConsultationWork(tx, call, completedAt, lead.assignedSalesManagerId ?? call.salesManagerId, nextActionAt);
+      else await cancelConsultationWork(tx, leadId, [call.id], completedAt);
       await tx.notificationLog.updateMany({ where: { leadId, type: "LEAD_EXPERT_CALL_REQUEST", status: "PENDING" }, data: { status: "CANCELLED" } });
-      const updated = await tx.lead.update({ where: { id: leadId }, data: { ...leadStatusUpdate(lead.status, "RECALL"), callbackReason: "FOLLOW_UP" } });
+      const updated = await tx.lead.update({
+        where: { id: leadId },
+        data: { ...leadStatusUpdate(lead.status, "RECALL"), callbackReason: "FOLLOW_UP", ...(await consultationOutcomeStage(tx, lead, expertId, dto.reason, call.id)) },
+      });
       await tx.leadActivity.create({
         data: { leadId, actorUserId: expertId, type: "EXPERT_FOLLOW_UP", metadata: { callId: call.id, reason: dto.reason, comment: dto.comment?.trim() ?? null } },
       });

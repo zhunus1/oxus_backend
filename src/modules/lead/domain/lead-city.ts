@@ -1,12 +1,19 @@
 import type { Prisma } from "generated/prisma/client";
 import { calculatorQuestionnaire } from "./calculator-questionnaire";
 
-const cityQuestions = Object.values(calculatorQuestionnaire.questionnaires).flatMap(questions => questions.filter(question => question.id === "city"));
-const questionTexts = [...new Set(cityQuestions.flatMap(question => Object.values(question.text)))];
-const legacyQuestions = questionTexts.flatMap(text => [`@.questionText == ${JSON.stringify(text)}`, `@.question == ${JSON.stringify(text)}`]);
+const questions = Object.values(calculatorQuestionnaire.questionnaires).flat();
+const cityOptions = questions.find(question => question.id === "city")!.options;
+
+function answerPath(id: "city" | "grade") {
+  const questionTexts = [...new Set(questions.filter(question => question.id === id).flatMap(question => Object.values(question.text)))];
+  const legacyQuestions = questionTexts.flatMap(text => [`@.questionText == ${JSON.stringify(text)}`, `@.question == ${JSON.stringify(text)}`]);
+  return `$.answers[*] ? (@.questionId == "${id}" || ((!exists(@.questionId) || @.questionId == null || @.questionId == "") && (${legacyQuestions.join(" || ")})))`;
+}
 
 // Older calculator submissions contain localized question/answer snapshots without IDs.
-export const CITY_ANSWER_JSON_PATH = `$.answers[*] ? (@.questionId == "city" || ((!exists(@.questionId) || @.questionId == null || @.questionId == "") && (${legacyQuestions.join(" || ")})))`;
+export const CITY_ANSWER_JSON_PATH = answerPath("city");
+export const GRADE_ANSWER_JSON_PATH = answerPath("grade");
+export const CITY_OPTION_LABELS = Object.fromEntries(cityOptions.filter(option => option.id !== "other").map(option => [option.id, option.label]));
 
 export function leadCityFromAnswer(answer: Prisma.JsonValue | null, locale: string | null): string | null {
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) return null;
@@ -15,6 +22,20 @@ export function leadCityFromAnswer(answer: Prisma.JsonValue | null, locale: stri
     if (typeof value === "string" && value.trim()) return value.trim();
   }
   const optionId = Array.isArray(answer.optionIds) ? answer.optionIds[0] : answer.optionId;
-  const option = cityQuestions[0].options.find(option => option.id === optionId);
-  return option && option.id !== "other" ? option.label[locale === "kk" ? "kk" : "ru"] : null;
+  return typeof optionId === "string" && Object.hasOwn(CITY_OPTION_LABELS, optionId) ? CITY_OPTION_LABELS[optionId][locale === "kk" ? "kk" : "ru"] : null;
+}
+
+export function leadGradeFromAnswer(grade: Prisma.JsonValue | null, answer: Prisma.JsonValue | null, locale: string | null) {
+  if (typeof grade === "number" && Number.isInteger(grade) && grade > 0 && grade <= 12) return locale === "kk" ? `${grade}-сынып` : `${grade} класс`;
+  if (typeof grade === "string" && grade.trim()) return grade.trim();
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) return null;
+  const optionId = Array.isArray(answer.optionIds) ? answer.optionIds[0] : answer.optionId;
+  if (typeof optionId === "string" && /^\d{1,2}$/.test(optionId)) return locale === "kk" ? `${optionId}-сынып` : `${optionId} класс`;
+  for (const value of [answer.freeText, answer.answerText, answer.answer]) if (typeof value === "string" && value.trim()) return value.trim();
+  const labels = {
+    "8-or-below": { ru: "8 класс или младше", kk: "8-сынып немесе одан төмен" },
+    "11-12": { ru: "11/12 класс", kk: "11/12-сынып" },
+    graduated: { ru: "Окончил(а) школу", kk: "Мектепті бітірді" },
+  };
+  return typeof optionId === "string" && Object.hasOwn(labels, optionId) ? labels[optionId as keyof typeof labels][locale === "kk" ? "kk" : "ru"] : null;
 }

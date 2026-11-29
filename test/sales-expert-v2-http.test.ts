@@ -10,7 +10,7 @@ import { before, after, test } from "node:test";
 import { Test } from "@nestjs/testing";
 import { JwtService } from "@nestjs/jwt";
 import { Reflector } from "@nestjs/core";
-import { Logger, ValidationPipe, type INestApplication } from "@nestjs/common";
+import { ConflictException, Logger, ValidationPipe, type INestApplication } from "@nestjs/common";
 import { useContainer } from "class-validator";
 import request from "supertest";
 import type { PrismaService as PrismaServiceType } from "../src/database/prisma.service";
@@ -169,6 +169,37 @@ for (const status of ["REQUESTED", "CONFIRMED"] as const)
     await http(admin, "patch", `/${cancelled.body.id}`).send({ status: "REQUESTED" }).expect(409);
     assert.equal((await prisma.consultation.findUniqueOrThrow({ where: { id: adjacent.body.id } })).startTime.toISOString(), shifted(f.dto, 30).startTime);
   });
+
+test("HTTP: ordinary consultations cannot use the Sales brief buffer, which is released on cancellation", async () => {
+  const f = await fixture();
+  const startTime = f.dto.startTime;
+  const endTime = new Date(Date.parse(startTime) + 3600_000).toISOString();
+  const booking = { expertUserId: f.expert.id, startTime, endTime, format: "ONLINE" };
+  const preview = await calls.preview(sales, f.lead.id, booking);
+  const buffer = await http(admin, "post").send(shifted(f.dto, 60)).expect(201);
+  await assert.rejects(calls.savePreview(sales, f.lead.id, preview.invitationId), ConflictException);
+  await http(admin, "patch", `/${buffer.body.id}`).send({ status: "CANCELLED" }).expect(200);
+  const booked = await calls.savePreview(sales, f.lead.id, preview.invitationId);
+  await http(admin, "post").send(shifted(f.dto, 60)).expect(409);
+  await http(admin, "post").send(shifted(f.dto, 75)).expect(201);
+  await prisma.leadExpertCall.update({ where: { id: booked.id }, data: { status: "COMPLETED", outcome: "FOLLOW_UP" } });
+  await http(admin, "post").send(shifted(f.dto, 60)).expect(409);
+  await prisma.leadExpertCall.update({ where: { id: booked.id }, data: { status: "CANCELLED" } });
+  await http(admin, "post")
+    .send({ ...shifted(f.dto, 60), endTime: shifted(f.dto, 45).endTime })
+    .expect(201);
+});
+
+test("PostgreSQL: a Sales save and an ordinary booking in its buffer cannot both succeed", async () => {
+  const f = await fixture();
+  const startTime = f.dto.startTime;
+  const endTime = new Date(Date.parse(startTime) + 3600_000).toISOString();
+  const preview = await calls.preview(sales, f.lead.id, { expertUserId: f.expert.id, startTime, endTime, format: "ONLINE" });
+  const [salesResult, ordinary] = await Promise.allSettled([calls.savePreview(sales, f.lead.id, preview.invitationId), http(admin, "post").send(shifted(f.dto, 60))]);
+  assert.equal(ordinary.status, "fulfilled");
+  assert.equal(ordinary.value.status, salesResult.status === "fulfilled" ? 409 : 201);
+  if (salesResult.status === "rejected") assert.equal(salesResult.reason.getStatus(), 409);
+});
 
 test("HTTP: time edits exclude self, reject invalid intervals and synchronize the linked meeting", async () => {
   const f = await fixture();

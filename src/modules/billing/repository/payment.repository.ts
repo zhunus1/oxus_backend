@@ -3,6 +3,7 @@ import { CreateTransactionDto } from "../api/dtos/create-payment.dto";
 import { PrismaService } from "src/database/prisma.service";
 import { Prisma, SubscriptionTier, Transaction } from "generated/prisma/client";
 import { leadTransaction } from "src/modules/lead/domain/lead-transaction";
+import { legacyGatewayContract, manualReceiptContract } from "src/modules/contract/domain/contract-payment-routing";
 import { TIER_SLOTS } from "src/modules/studentportrait/domain/contract-benefits";
 import { USER_JOURNEY_EVENT } from "src/modules/user-journey/user-journey.constants";
 import type { VerifiedFreedomPayment } from "../domain/freedom-signature";
@@ -52,11 +53,14 @@ export class TransactionRepository {
       if (!["PENDING", "FAILED"].includes(transaction.status)) throw new ConflictException("Order is not awaiting payment");
       if (transaction.user.deletedAt || !["STUDENT", "SCHOOLBOY"].includes(transaction.user.role.code)) throw new ConflictException("Student account is unavailable");
       const manual = await tx.contract.findFirst({
-        where: { studentId: transaction.userId, OR: [{ paymentType: { not: null } }, { manualConfirmedAt: { not: null } }] },
+        where: { studentId: transaction.userId, ...manualReceiptContract },
         select: { id: true },
       });
       if (!manual) {
-        const signed = await tx.contract.findFirst({ where: { studentId: transaction.userId, status: { in: ["SIGNED", "PAID"] } }, select: { id: true } });
+        const signed = await tx.contract.findFirst({
+          where: { studentId: transaction.userId, status: { in: ["SIGNED", "PAID"] }, ...legacyGatewayContract },
+          select: { id: true },
+        });
         if (!signed) throw new ConflictException("No signed contract for this payment");
         const portrait = await tx.studentPortrait.update({
           where: { userId: transaction.userId },
@@ -71,7 +75,7 @@ export class TransactionRepository {
             update: { totalSlots: { increment: totalSlots } },
           });
         await tx.contract.updateMany({
-          where: { studentId: transaction.userId, status: "SIGNED", manualConfirmedAt: null, paymentType: null },
+          where: { studentId: transaction.userId, status: "SIGNED", ...legacyGatewayContract },
           data: { status: "PAID", paidAt: new Date() },
         });
         await tx.userJourneyEvent.create({

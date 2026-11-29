@@ -105,8 +105,8 @@ async function prepareStudent(questionnaire: Prisma.InputJsonObject = {}) {
   const lead = await readyLead(questionnaire);
   const result = await finalizeStudent(lead.id, identity());
   const portrait = await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: result.contract.studentId } });
-  assert.equal(result.lead.status, "CONVERTED");
-  assert.notEqual(portrait.consultantProfileId, null, "Manual signature and payment assign the expert");
+  assert.equal(result.lead.status, "CONTRACT_PENDING");
+  assert.equal(portrait.consultantProfileId, null, "Signing and recording a payment leave the student reserved until handoff");
   return { lead, result, portrait };
 }
 
@@ -425,9 +425,10 @@ test("P2: identity locking also preserves empty canonical fields while retaining
 
 async function manualLead(role: "parent" | "student") {
   const dto = identity();
-  const { lead } = await manual.create(managerId, { name: dto.firstname, phone: dto.phone, email: dto.email, role, locale: "ru", answers: [] });
-  assert(await sales.accept(lead.id, managerId));
-  return lead;
+  const result = await manual.create(managerId, { name: dto.firstname, phone: dto.phone, email: dto.email, role, locale: "ru", answers: [] });
+  assert(result.created);
+  assert(await sales.accept(result.lead.id, managerId));
+  return result.lead;
 }
 
 for (const role of ["parent", "student"] as const) {
@@ -435,9 +436,11 @@ for (const role of ["parent", "student"] as const) {
     const lead = await manualLead(role);
     const saved = await manual.saveAnswers(managerId, lead.id, { role, locale: "kk", answers: [] });
     assert.equal((saved.normalizedPayload as Prisma.JsonObject).preferredLanguage, "kk");
-    const detail = await sales.findVisibleById(lead.id, managerId);
+    const detail = await sales.findOwnedDetail(lead.id, managerId);
     const list = await sales.list(managerId, { status: "NEW", page: 1, limit: 20, search: lead.email! });
-    assert.deepEqual({ detail: detail?.preferredLanguage, list: list.data.find(row => row.id === lead.id)?.preferredLanguage }, { detail: "kk", list: "kk" });
+    const row = list.data.find(row => row.id === lead.id);
+    assert(row && "preferredLanguage" in row);
+    assert.deepEqual({ detail: detail?.preferredLanguage, list: row.preferredLanguage }, { detail: "kk", list: "kk" });
   });
 }
 
@@ -470,7 +473,9 @@ test("P2: questionnaire and lead language both roll back if activity persistence
 
 test("manual creation accepts required contacts with the questionnaire omitted", async () => {
   const dto = identity();
-  const { lead } = await manual.create(managerId, { name: dto.firstname, phone: dto.phone, email: dto.email, role: "parent", locale: "kk" });
+  const result = await manual.create(managerId, { name: dto.firstname, phone: dto.phone, email: dto.email, role: "parent", locale: "kk" });
+  assert(result.created);
+  const { lead } = result;
   assert.equal(lead.status, "NEW");
   assert.equal(lead.assignedSalesManagerId, null);
   const snapshot = await prisma.leadSubmission.findFirstOrThrow({ where: { leadId: lead.id } });
@@ -608,9 +613,11 @@ test("Sales review: equal submission timestamps still return the latest snapshot
   const receivedAt = new Date();
   await prisma.leadSubmission.create({ data: { leadId: lead.id, sourceId: source.id, receivedAt, rawPayload: {}, metrics: { score: 1 } } });
   const newest = await prisma.leadSubmission.create({ data: { leadId: lead.id, sourceId: source.id, receivedAt, rawPayload: {}, metrics: { score: 2 } } });
-  assert.equal((await sales.findVisibleById(lead.id, managerId))?.submissions[0].id, newest.id);
+  assert.equal((await sales.findOwnedDetail(lead.id, managerId))?.submissions[0].id, newest.id);
   const result = await sales.list(managerId, { status: "RECALL", search: String(lead.id), page: 1, limit: 10 });
-  assert.equal(result.data.find(row => row.id === lead.id)?.submissions[0].id, newest.id);
+  const row = result.data.find(row => row.id === lead.id);
+  assert(row && "submissions" in row);
+  assert.equal(row.submissions[0].id, newest.id);
 });
 
 test("Sales review: editing callback comments does not recreate pending or delivered reminders", async () => {

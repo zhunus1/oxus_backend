@@ -2,9 +2,8 @@ import { contractInternalOmit, SafeContract } from "../domain/contract-read";
 import { commercialTerms } from "../domain/manual-contract";
 import { pageBounds, PageQueryDto } from "src/common/dto/page-query.dto";
 import { recordContractEmails } from "../domain/contract-emails";
+import { legacyGatewayContract, manualReceiptContract } from "../domain/contract-payment-routing";
 import { leadTransaction } from "src/modules/lead/domain/lead-transaction";
-import { leadStatusUpdate } from "src/modules/lead/domain/lead-status";
-import { TIER_SLOTS } from "src/modules/studentportrait/domain/contract-benefits";
 import { BadRequestException, ConflictException, Injectable } from "@nestjs/common";
 import { BaseRepository } from "src/database/prisma.repository";
 import { ContractStatus } from "generated/prisma/client";
@@ -18,7 +17,7 @@ export const CONTRACT_INCLUDE = {
   signedByUser: { select: { id: true, firstname: true, lastname: true, email: true } },
 } as const;
 
-/** Persists contracts and atomically applies CRM conversion when the student signs. */
+/** Persists contracts, signatures and their delivery intents. */
 @Injectable()
 export class ContractRepository extends BaseRepository {
   async assertStudentRead(studentId: number, contractId?: string) {
@@ -132,7 +131,7 @@ export class ContractRepository extends BaseRepository {
     });
   }
 
-  /** Finalizes a CRM contract, verifies the signing state, and grants assignment and benefits exactly once. */
+  /** Records the student signature and persists the signed-copy notification. */
   async studentSign(
     id: string,
     data: {
@@ -150,21 +149,13 @@ export class ContractRepository extends BaseRepository {
       if (contract.status !== ContractStatus.PENDING_STUDENT || (lead && lead.status !== "CONTRACT_PENDING")) throw new ConflictException("Contract has already changed");
       if (expectedOtpHash && (contract.studentOtpHash !== expectedOtpHash || !contract.studentOtpExpiry || contract.studentOtpExpiry < new Date()))
         throw new ConflictException("Signing code has changed or expired");
-      if (!lead) {
-        const signed = await tx.contract.update({
-          where: { id },
-          data: { ...data, status: ContractStatus.SIGNED, studentSignedAt: new Date(), studentOtpHash: null, studentOtpExpiry: null },
-          omit: contractInternalOmit,
-          include: CONTRACT_INCLUDE,
-        });
-        await recordContractEmails(tx, signed, "CONTRACT_SIGNED_COPY");
-        return signed;
+      if (lead) {
+        if (!lead.assignedExpertUserId || contract.signedByUserId !== lead.assignedExpertUserId) throw new ConflictException("Contract signer must match the assigned expert");
+        const expert = await tx.consultantProfile.findUnique({ where: { userId: lead.assignedExpertUserId } });
+        if (!expert) throw new ConflictException("Expert profile is missing");
+        const portrait = await tx.studentPortrait.findUniqueOrThrow({ where: { userId: contract.studentId } });
+        if (portrait.consultantProfileId && portrait.consultantProfileId !== expert.id) throw new ConflictException("Student is now assigned to another expert");
       }
-      if (!lead.assignedExpertUserId || contract.signedByUserId !== lead.assignedExpertUserId) throw new ConflictException("Contract signer must match the assigned expert");
-      const expert = await tx.consultantProfile.findUnique({ where: { userId: lead.assignedExpertUserId } });
-      if (!expert) throw new ConflictException("Expert profile is missing");
-      const portrait = await tx.studentPortrait.findUniqueOrThrow({ where: { userId: contract.studentId } });
-      if (portrait.consultantProfileId && portrait.consultantProfileId !== expert.id) throw new ConflictException("Student is now assigned to another expert");
       const signed = await tx.contract.update({
         where: { id },
         data: { ...data, status: ContractStatus.SIGNED, studentSignedAt: new Date(), studentOtpHash: null, studentOtpExpiry: null },
@@ -172,18 +163,6 @@ export class ContractRepository extends BaseRepository {
         include: CONTRACT_INCLUDE,
       });
       await recordContractEmails(tx, signed, "CONTRACT_SIGNED_COPY");
-      await tx.studentPortrait.update({ where: { userId: contract.studentId }, data: { subscription: contract.subscriptionTier, consultantProfileId: expert.id } });
-      const totalSlots = TIER_SLOTS[contract.subscriptionTier];
-      if (totalSlots)
-        await tx.studentPackage.upsert({
-          where: { studentId_expertId: { studentId: contract.studentId, expertId: expert.id } },
-          create: { studentId: contract.studentId, expertId: expert.id, totalSlots },
-          update: { totalSlots: { increment: totalSlots } },
-        });
-      await tx.lead.update({ where: { id: lead.id }, data: { ...leadStatusUpdate(lead.status, "CONVERTED"), convertedAt: new Date() } });
-      await tx.leadActivity.create({
-        data: { leadId: lead.id, actorUserId: contract.studentId, type: "LEAD_CONVERTED", metadata: { contractId: id, studentId: contract.studentId } },
-      });
       return signed;
     });
   }
@@ -251,12 +230,15 @@ export class ContractRepository extends BaseRepository {
   }
 
   async usesManualPayments(studentId: number): Promise<boolean> {
-    return !!(await this.prisma.contract.findFirst({ where: { studentId, OR: [{ paymentType: { not: null } }, { manualConfirmedAt: { not: null } }] }, select: { id: true } }));
+    return !!(await this.prisma.contract.findFirst({
+      where: { studentId, ...manualReceiptContract },
+      select: { id: true },
+    }));
   }
 
   async markPaidForStudent(studentId: number): Promise<number> {
     const res = await this.prisma.contract.updateMany({
-      where: { studentId, status: ContractStatus.SIGNED, manualConfirmedAt: null, paymentType: null },
+      where: { studentId, status: ContractStatus.SIGNED, ...legacyGatewayContract },
       data: { status: ContractStatus.PAID, paidAt: new Date() },
     });
     return res.count;

@@ -119,7 +119,8 @@ describe("ConsultationRepository expert meeting lists", () => {
       select: { id: true },
       where: expect.objectContaining({
         expertUserId: 23,
-        status: { in: ["REQUESTED", "CONFIRMED"] },
+        startTime: { lt: new Date("2026-09-01T10:30:00Z") },
+        OR: expect.arrayContaining([{ status: { in: ["REQUESTED", "CONFIRMED"] }, reservedUntil: { gt: new Date("2026-09-01T10:00:00Z") } }]),
       }),
     });
     expect(result).toBeNull();

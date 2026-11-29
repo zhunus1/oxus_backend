@@ -9,6 +9,42 @@ const ingestionLeadInclude = {
   submissions: { orderBy: { receivedAt: "desc" as const } },
 } as const;
 
+type LeadSubmissionInput = { sourceId: number; mapping: LeadSourceMapping; rawPayload: Prisma.InputJsonObject };
+
+type LeadCreationInput = LeadSubmissionInput & {
+  sourceCode: string;
+  createdByUserId?: number;
+  workflow?: Pick<
+    Prisma.LeadUncheckedCreateInput,
+    | "salesStage"
+    | "assignedSalesManagerId"
+    | "acceptedAt"
+    | "studentId"
+    | "studentName"
+    | "schoolName"
+    | "admissionYear"
+    | "serviceCode"
+    | "inquiryType"
+    | "contactChannel"
+    | "familyInterestConfirmed"
+    | "inquiryRequest"
+    | "qualification"
+  >;
+};
+
+function submissionData({ sourceId, mapping, rawPayload }: LeadSubmissionInput) {
+  return {
+    sourceId,
+    externalSubmissionId: mapping.externalSubmissionId,
+    schemaVersion: mapping.schemaVersion,
+    calculatorVersion: mapping.calculatorVersion,
+    rawPayload,
+    normalizedPayload: mapping.normalizedPayload,
+    metrics: mapping.metrics,
+    submittedAt: mapping.submittedAt,
+  };
+}
+
 @Injectable()
 export class LeadIngestionRepository {
   constructor(private readonly prisma: PrismaService) {}
@@ -28,27 +64,19 @@ export class LeadIngestionRepository {
     });
   }
 
-  createLeadWithSubmission(params: { sourceId: number; sourceCode: string; mapping: LeadSourceMapping; rawPayload: Prisma.InputJsonObject; createdByUserId?: number }) {
-    const { sourceId, sourceCode, mapping, rawPayload, createdByUserId } = params;
+  createLeadWithSubmission(params: LeadCreationInput, tx?: Prisma.TransactionClient) {
+    const { sourceId, sourceCode, mapping, createdByUserId, workflow } = params;
 
-    return this.prisma.$transaction(async tx => {
-      return tx.lead.create({
+    const create = (client: Prisma.TransactionClient) =>
+      client.lead.create({
         data: {
           ...mapping.normalized,
+          salesStage: "UNPROCESSED",
+          inquiryType: "INBOUND",
           originSourceId: sourceId,
           createdByUserId,
-          submissions: {
-            create: {
-              sourceId,
-              externalSubmissionId: mapping.externalSubmissionId,
-              schemaVersion: mapping.schemaVersion,
-              calculatorVersion: mapping.calculatorVersion,
-              rawPayload,
-              normalizedPayload: mapping.normalizedPayload,
-              metrics: mapping.metrics,
-              submittedAt: mapping.submittedAt,
-            },
-          },
+          ...workflow,
+          submissions: { create: submissionData(params) },
           activities: {
             create: {
               actorUserId: createdByUserId,
@@ -59,7 +87,11 @@ export class LeadIngestionRepository {
         },
         include: ingestionLeadInclude,
       });
-    });
+    return tx ? create(tx) : this.prisma.$transaction(create);
+  }
+
+  appendSubmission(tx: Prisma.TransactionClient, leadId: number, params: LeadSubmissionInput) {
+    return tx.leadSubmission.create({ data: { leadId, ...submissionData(params) } });
   }
 
   isUniqueConstraintError(error: unknown): boolean {

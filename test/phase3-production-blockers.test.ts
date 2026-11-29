@@ -281,8 +281,12 @@ test("R02 new manual SIGNED installments and first-receipt retry remain valid af
   await prisma.studentPortrait.update({ where: { userId: c.studentId }, data: { consultantProfileId: next.id } });
   await http(otherExpert, "post", `/contracts/${c.id}/confirm-manual`).send(body).expect(201);
   await http(otherExpert, "post", `/contracts/${c.id}/installments/2/confirm`).send({ amount: 750000, paidAt: "2026-02-28T10:00:00Z" }).expect(201);
-  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: c.id } })).status, "PAID");
-  assert.equal((await prisma.studentPackage.findFirstOrThrow({ where: { studentId: c.studentId } })).totalSlots, 10);
+  const paid = await prisma.contract.findUniqueOrThrow({ where: { id: c.id }, include: { lead: { select: { status: true } } } });
+  assert.equal(paid.status, "PAID");
+  assert.equal(paid.supportStartedAt, null);
+  assert.equal(paid.lead?.status, "CONTRACT_PENDING");
+  assert.equal((await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: c.studentId } })).consultantProfileId, next.id);
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: c.studentId } }), 0);
 });
 
 test("R02 read-only audit classifies synthetic final-schema candidates without treating payments as grant proof", async () => {

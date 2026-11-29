@@ -16,6 +16,7 @@ const built = createRequire(resolve("package.json"));
 const klass = (path: string, name: string) => built(`./dist/src/${path}.js`)[name];
 const PrismaService = klass("database/prisma.service", "PrismaService");
 const LeadIngestionRepository = klass("modules/lead/repository/lead-ingestion.repository", "LeadIngestionRepository");
+const SalesLeadRepository = klass("modules/lead/repository/sales-lead.repository", "SalesLeadRepository");
 const ManualLeadV2Service = klass("modules/lead/service/manual-lead-v2.service", "ManualLeadV2Service");
 const CalculatorQuestionnaireService = klass("modules/lead/service/calculator-questionnaire.service", "CalculatorQuestionnaireService");
 const SalesV2Controller = klass("modules/lead/api/sales-v2.controller", "SalesV2Controller");
@@ -37,9 +38,10 @@ let otherManagerId: number;
 let outsiderId: number;
 const createdEvents: number[] = [];
 const updatedEvents: number[] = [];
+const updatedRecipients: { id: number; userId: number }[] = [];
 const payload = () => ({ name: "Manual Student", phone: "+77000000001", email: `${randomUUID()}@example.test`, role: "student", locale: "ru", quizVersion: "2026-08-22", answers });
 const authorization = (id: number) => `Bearer ${jwt.sign({ sub: id }, { secret, expiresIn: 60 })}`;
-const create = (body: object) => request(app.getHttpServer()).post(`${prefix}/leads`).set("Authorization", authorization(managerId)).send(body);
+const create = (body: object, userId = managerId) => request(app.getHttpServer()).post(`${prefix}/leads`).set("Authorization", authorization(userId)).send(body);
 const save = (leadId: number, body: object, userId = managerId) =>
   request(app.getHttpServer()).patch(`${prefix}/leads/${leadId}/questionnaire`).set("Authorization", authorization(userId)).send(body);
 
@@ -63,7 +65,10 @@ before(async () => {
         provide: LeadRealtimeGateway,
         useValue: {
           emitLeadCreated: (lead: { id: number }) => createdEvents.push(lead.id),
-          emitLeadUpdated: (_userId: number, lead: { id: number }) => updatedEvents.push(lead.id),
+          emitLeadUpdated: (userId: number, lead: { id: number }) => {
+            updatedEvents.push(lead.id);
+            updatedRecipients.push({ id: lead.id, userId });
+          },
         },
       },
     ],
@@ -86,6 +91,149 @@ after(async () => {
   else process.env.JWT_SECRET = originalSecret;
 });
 
+test("quick create accepts one contact and returns an anonymized queue preview", async () => {
+  for (const input of [{ phone: "+7 (771) 002-01-70" }, { email: `test-${randomUUID()}@example.test` }]) {
+    const result = await create(input).expect(201);
+    const leadId = result.body.lead.id;
+    const lead = await prisma.lead.findUniqueOrThrow({ where: { id: leadId }, include: { originSource: true, submissions: true, tasks: true } });
+    assert.deepEqual(result.body, {
+      created: true,
+      lead: { id: leadId, title: `Заявка №${leadId}`, status: "NEW", salesStage: "UNPROCESSED", createdAt: lead.createdAt.toISOString() },
+    });
+    assert.equal(lead.assignedSalesManagerId, null);
+    assert.equal(lead.displayName, null);
+    assert.equal(lead.role, null);
+    assert.equal(lead.preferredLanguage, null);
+    assert.equal(lead.originSource.code, "office-manual");
+    assert.deepEqual(lead.tasks, []);
+    assert.deepEqual(lead.submissions[0].rawPayload, input);
+    assert.equal(lead.submissions[0].metrics, null);
+    assert.equal(createdEvents.filter(id => id === leadId).length, 1);
+  }
+  const count = await prisma.lead.count();
+  await create({ name: "No contact" }).expect(400);
+  await create({ phone: "not a phone", email: "good@example.test" }).expect(400);
+  await create({ phone: "+77710020170", answers }).expect(400);
+  assert.equal(await prisma.lead.count(), count);
+
+  const input = { phone: "+77710020170", role: "parent", locale: "ru" };
+  const first = await create(input).expect(201);
+  const second = await create(input).expect(201);
+  assert.notEqual(first.body.lead.id, second.body.lead.id);
+  const saved = await prisma.leadSubmission.findFirstOrThrow({ where: { leadId: first.body.lead.id } });
+  assert.equal(saved.metrics, null);
+});
+
+test("quick create assigns the chosen working stage and requires evidence for other stages", async () => {
+  const contact = { phone: "+77710020171" };
+  const created = await create({ ...contact, salesStage: "ASSIGNED" }).expect(201);
+  const leadId = created.body.lead.id;
+  const lead = await prisma.lead.findUniqueOrThrow({ where: { id: leadId }, include: { tasks: true } });
+  assert.equal(lead.assignedSalesManagerId, managerId);
+  assert.equal(lead.salesStage, "ASSIGNED");
+  assert(lead.acceptedAt);
+  assert.equal(lead.tasks.length, 1);
+  assert.equal(lead.tasks[0].assigneeId, managerId);
+  assert.equal(lead.tasks[0].title, "Первый контакт");
+  assert(!createdEvents.includes(leadId));
+  assert(updatedRecipients.some(event => event.id === leadId && event.userId === managerId));
+
+  await create({ ...contact, salesStage: "SCHOOL_BASE" }).expect(400);
+  const school = await create({ ...contact, salesStage: "SCHOOL_BASE", schoolName: "Fixture school", studentName: "Pupil" }).expect(201);
+  assert.equal(school.body.lead.salesStage, "SCHOOL_BASE");
+  assert.equal(school.body.lead.inquiryType, "SCHOOL_BASE");
+  assert.equal(school.body.lead.originSource.code, "school-base");
+  assert.equal(school.body.lead.assignedSalesManagerId, managerId);
+  assert.equal(school.body.lead.title, "Pupil");
+
+  await create({ ...contact, salesStage: "IN_PROGRESS" }).expect(400);
+  const nextAction = { title: "Обсудить сроки", dueAt: new Date(Date.now() + 3600_000).toISOString() };
+  const workingDeal = {
+    ...contact,
+    salesStage: "IN_PROGRESS",
+    familyInterestConfirmed: true,
+    request: "Уточнить варианты поступления",
+    qualification: "NEEDS_CLARIFICATION",
+    nextAction,
+  };
+  await create({ ...workingDeal, familyInterestConfirmed: false }).expect(400);
+  await create({ ...workingDeal, nextAction: { ...nextAction, dueAt: nextAction.dueAt.slice(0, -1) } }).expect(400);
+  await create({ ...workingDeal, nextAction: { ...nextAction, dueAt: "2000-01-01T00:00:00Z" } }).expect(400);
+  const inProgress = await create(workingDeal).expect(201);
+  assert.equal(inProgress.body.lead.salesStage, "IN_PROGRESS");
+  assert.equal(inProgress.body.lead.assignedSalesManagerId, managerId);
+  const task = await prisma.leadTask.findFirstOrThrow({ where: { leadId: inProgress.body.lead.id } });
+  assert.equal(task.title, nextAction.title);
+  assert.equal(task.dueAt.toISOString(), nextAction.dueAt);
+
+  const count = await prisma.lead.count();
+  for (const salesStage of ["NO_ANSWER", "CONSULTATION_SCHEDULED", "CONSULTATION_COMPLETED", "POTENTIAL_CLIENT", "PREPAYMENT_RECEIVED", "CLOSED_LOST"]) {
+    await create({ ...contact, salesStage }).expect(400);
+  }
+  assert.equal(await prisma.lead.count(), count);
+});
+
+test("quick create can record an inbound source and an independent contact channel", async () => {
+  const contact = { phone: "+77710020171", salesStage: "ASSIGNED" };
+  const { body } = await create({ ...contact, source: "whatsapp", contactChannel: "PHONE" }).expect(201);
+  assert.equal(body.lead.originSource.code, "whatsapp");
+  assert.equal(body.lead.contactChannel, "PHONE");
+  const lead = await prisma.lead.findUniqueOrThrow({ where: { id: body.lead.id }, include: { submissions: { include: { source: true } } } });
+  assert.equal(lead.submissions[0].source.code, "whatsapp");
+  const rawPayload = lead.submissions[0].rawPayload;
+  assert(rawPayload && typeof rawPayload === "object" && !Array.isArray(rawPayload));
+  assert.equal(rawPayload.contactChannel, "PHONE");
+  await create({ ...contact, source: "school-base" }).expect(400);
+  await create({ ...contact, source: "express" }).expect(400);
+  await create({ ...contact, contactChannel: "UNKNOWN" }).expect(400);
+});
+
+test("repeat inquiries link to the same sale by student, year and service, including concurrent submissions", async () => {
+  const student = await prisma.user.create({
+    data: { firstname: "Other", lastname: "Pupil", email: `${randomUUID()}@example.test`, password: "unused", role: { connect: { code: "STUDENT" } } },
+  });
+  const input = { phone: "+77710020172", studentId: outsiderId, admissionYear: 2028, serviceCode: "ADMISSION", salesStage: "ASSIGNED", role: "student", locale: "ru", answers };
+  const replies = await Promise.all([create(input), create(input)]);
+  assert(replies.every(reply => reply.status === 201));
+  const original = replies.find(reply => reply.body.created === true);
+  assert(original);
+  assert.equal(replies.filter(reply => reply.body.created === false).length, 1);
+  const leadId = original.body.lead.id;
+  const repeat = await create(
+    { ...input, answers: undefined, salesStage: "UNPROCESSED", email: "updated@example.test", source: "whatsapp", contactChannel: "WHATSAPP" },
+    otherManagerId,
+  ).expect(201);
+  assert.deepEqual(repeat.body, { created: false });
+  const persisted = await prisma.lead.findUniqueOrThrow({ where: { id: leadId }, include: { originSource: true, submissions: { include: { source: true } }, tasks: true } });
+  assert.equal(persisted.assignedSalesManagerId, managerId);
+  assert.equal(persisted.salesStage, "ASSIGNED");
+  assert.equal(persisted.email, null);
+  assert.equal(persisted.originSource.code, "office-manual");
+  assert.equal(persisted.contactChannel, null);
+  assert(persisted.submissions.some(submission => submission.source.code === "whatsapp"));
+  assert.equal(persisted.submissions.length, 3);
+  assert.equal(persisted.tasks.length, 1);
+  assert(updatedRecipients.some(event => event.id === leadId && event.userId === managerId));
+  assert(!updatedRecipients.some(event => event.id === leadId && event.userId === otherManagerId));
+  const sales = new SalesLeadRepository(prisma);
+  const detail = await sales.findOwnedDetail(leadId, managerId);
+  assert.equal(detail.submissions.length, 1);
+  assert.equal(detail.repeatInquiries.length, 2);
+  assert(detail.repeatInquiries.some((submission: { rawPayload: { email?: string } }) => submission.rawPayload.email === "updated@example.test"));
+  assert.equal(await sales.findOwnedDetail(leadId, otherManagerId), null);
+  const { data } = await sales.list(managerId, { search: `${leadId}`, page: 1, limit: 10 });
+  const row = data.find((item: { id: number }) => item.id === leadId);
+  assert.equal(row.city, "Алматы");
+  assert.deepEqual(row.submissions[0].metrics, { score: 20, percent: 2, universities: 2, provisional: true });
+
+  for (const change of [{ studentId: student.id }, { admissionYear: 2029 }, { serviceCode: "IELTS" }]) {
+    const other = await create({ ...input, ...change }).expect(201);
+    assert.equal(other.body.created, true);
+    assert.notEqual(other.body.lead.id, leadId);
+  }
+  await create({ ...input, studentId: managerId }).expect(400);
+});
+
 test("manual creation saves exact frontend results and keeps original contacts, source and notifications", async () => {
   const body = { ...payload(), ...metrics };
   const response = await create(body).expect(201);
@@ -103,7 +251,7 @@ test("manual creation saves exact frontend results and keeps original contacts, 
   assert.equal(createdEvents.filter(id => id === leadId).length, 1);
 });
 
-test("old requests and omitted questionnaires retain server-calculated results", async () => {
+test("submitted questionnaires and quiz versions retain server-calculated results", async () => {
   for (const [input, expected] of [
     [payload(), { score: 20, percent: 2, universities: 2, provisional: true }],
     [
@@ -112,10 +260,20 @@ test("old requests and omitted questionnaires retain server-calculated results",
     ],
   ] as const) {
     const response = await create(input).expect(201);
-    assert.deepEqual(response.body.lead.submissions[0].metrics, expected);
+    const submission = await prisma.leadSubmission.findFirstOrThrow({ where: { leadId: response.body.lead.id } });
+    assert.deepEqual(submission.metrics, expected);
   }
   const zero = await create({ ...payload(), score: 0, percent: 0, universities: 0 }).expect(201);
-  assert.deepEqual(zero.body.lead.submissions[0].metrics, { score: 0, percent: 0, universities: 0, provisional: true });
+  const submission = await prisma.leadSubmission.findFirstOrThrow({ where: { leadId: zero.body.lead.id } });
+  assert.deepEqual(submission.metrics, { score: 0, percent: 0, universities: 0, provisional: true });
+});
+
+test("a deal without a role can save its first questionnaire", async () => {
+  const { body } = await create({ phone: "+77710020173", salesStage: "ASSIGNED" }).expect(201);
+  await save(body.lead.id, { role: "parent", locale: "ru", answers: [] }).expect(200);
+  const lead = await prisma.lead.findUniqueOrThrow({ where: { id: body.lead.id } });
+  assert.equal(lead.role, "parent");
+  await save(lead.id, { role: "student", locale: "ru", answers: [] }).expect(400);
 });
 
 test("saving answers appends frontend metrics without changing the old snapshot; legacy saves still calculate", async () => {

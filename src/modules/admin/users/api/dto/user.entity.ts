@@ -8,6 +8,7 @@ export class UserEntity implements Partial<User> {
   middlename: string | null;
   email: string;
   phoneNumber: string | null;
+  avatarUrl: string | null = null;
   organisationId: number | null;
   countryId: number | null;
   citizenshipCountryId: number | null;

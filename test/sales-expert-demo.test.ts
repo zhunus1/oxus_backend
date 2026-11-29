@@ -70,8 +70,10 @@ test("36 CRM fixtures: read-only preview, relations, visibility, preserved progr
     assert(call.invitationId, "Every call uses the v2 invitation flow");
     assert(call.createdAt < call.startTime && call.startTime.getTime() - call.createdAt.getTime() >= 4 * 3_600_000);
     assert(call.lead.createdAt < call.createdAt);
-    assert(call.endTime <= occupied.startTime || call.startTime >= occupied.endTime, "Existing consultations are respected");
-    if (i) assert(calls[i - 1].endTime <= call.startTime, "No overlapping demo appointments, including history");
+    assert(call.reservedUntil);
+    assert.equal(+call.reservedUntil - +call.endTime, 15 * 60_000);
+    assert(call.reservedUntil <= occupied.startTime || call.startTime >= occupied.endTime, "Existing consultations are respected");
+    if (i) assert(calls[i - 1].reservedUntil! <= call.startTime, "Demo appointments and buffers do not overlap");
     if (call.format === "OFFICE") assert.equal(call.meetingId, null);
     if (call.status === "CONFIRMED" && call.format === "ONLINE") {
       assert.equal(call.meeting!.roomName, call.invitation!.roomName);
@@ -230,10 +232,12 @@ test("36 CRM fixtures: read-only preview, relations, visibility, preserved progr
   await assert.rejects(seedSalesExpertDemo(prisma, { ...renamed, salesEmail: renamed.expertEmail, expertEmail: renamed.salesEmail }, now), /Active SALES_MANAGER required/);
   assert.deepEqual(await counts(), unchangedCounts);
 
-  const nextDay = await seedSalesExpertDemo(prisma, { apply: true }, demoTime("2026-09-12", 8 * 60));
-  assert.equal(nextDay.created, 36, "A new launch day creates a new three-day batch without overwriting yesterday's progress");
-  assert.equal(nextDay.startDate, "2026-09-12");
-  assert.equal(nextDay.endDate, "2026-09-14");
-  assert.deepEqual([...new Set(nextDay.entries.map(entry => entry.day))], ["2026-09-12", "2026-09-13", "2026-09-14"]);
+  await assert.rejects(seedSalesExpertDemo(prisma, { apply: true }, demoTime("2026-09-12", 8 * 60)), /Not enough free slots/);
+  assert.deepEqual(await counts(), unchangedCounts);
+  const nextBatch = await seedSalesExpertDemo(prisma, { apply: true }, demoTime("2026-09-14", 8 * 60));
+  assert.equal(nextBatch.created, 36, "A free three-day window can be seeded without overwriting the earlier batch");
+  assert.equal(nextBatch.startDate, "2026-09-14");
+  assert.equal(nextBatch.endDate, "2026-09-16");
+  assert.deepEqual([...new Set(nextBatch.entries.map(entry => entry.day))], ["2026-09-14", "2026-09-15", "2026-09-16"]);
   assert.deepEqual(await prisma.lead.findUniqueOrThrow({ where: { id: first.leadId! }, include: { callbacks: true, activities: true } }), before);
 });
