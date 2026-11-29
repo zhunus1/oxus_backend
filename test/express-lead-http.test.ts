@@ -744,7 +744,7 @@ test("Sales records an agreed offer after a held consultation and retries withou
 });
 
 test("Sales combines city, branch, stage and search with pagination and matching city counts", async () => {
-  const token = randomUUID();
+  const token = `sales-cities-${randomUUID().replace(/\d/g, "")}`;
   const source = await prisma.leadSource.findUniqueOrThrow({ where: { code: "office-manual" } });
   const create = (assignedSalesManagerId: number | null, displayName: string, city: string) =>
     prisma.lead.create({
@@ -765,7 +765,7 @@ test("Sales combines city, branch, stage and search with pagination and matching
   const unknown = await create(managerId, token, "other");
   await edit(unknown.id, { branchCode: "almaty" }).expect(200);
   await create(otherManagerId, token, "shymkent");
-  const queued = await create(null, token, "shymkent");
+  await create(null, token, "shymkent");
   const get = (endpoint: string, query: object) => request(app.getHttpServer()).get(endpoint).set("Authorization", authorization(managerId)).query(query);
   const filters = { branchCode: "almaty", search: token, status: "NEW", salesStage: "ASSIGNED" };
   const matching = (await get(salesPath, { ...filters, city: " ШЫМКЕНТ ", limit: 1 }).expect(200)).body;
@@ -787,10 +787,15 @@ test("Sales combines city, branch, stage and search with pagination and matching
   assert.equal(cities.data[0].count, 2);
   assert.deepEqual((await get(`${salesPath}/cities`, { ...filters, city: "Алматы" }).expect(200)).body.data, []);
   await get(salesPath, { branchCode: "invalid" }).expect(400);
-  assert.equal((await get(salesPath, { city: "Шымкент", search: queued.id }).expect(200)).body.meta.total, 0);
-  assert.deepEqual((await get(`${salesPath}/cities`, { source: source.code, city: "Шымкент", search: queued.id }).expect(200)).body.data, []);
-  const byId = (await get(salesPath, { branchCode: "almaty", search: unknown.id }).expect(200)).body.data;
-  assert.equal(byId.find((row: { id: number }) => row.id === unknown.id)?.city, null);
+  const cityQuery = { source: source.code, city: "Шымкент", search: token };
+  const allBranches = (await get(salesPath, cityQuery).expect(200)).body;
+  assert.equal(allBranches.meta.total, 3);
+  assert.deepEqual(new Set(allBranches.data.map((row: { id: number }) => row.id)), new Set([first.id, second.id, third.id]));
+  const cityBuckets = (await get(`${salesPath}/cities`, cityQuery).expect(200)).body.data;
+  assert.equal(cityBuckets.length, 1);
+  assert.equal(cityBuckets[0].count, 3);
+  const sameBranch = (await get(salesPath, { branchCode: "almaty", search: token }).expect(200)).body.data;
+  assert.equal(sameBranch.find((row: { id: number }) => row.id === unknown.id)?.city, null);
 });
 
 test("Sales city pagination uses one bounded SQL projection and deterministic receivedAt/id questionnaire ordering", async () => {
