@@ -33,6 +33,8 @@ const AdminController = klass("modules/admin/admin.controller", "AdminController
 const AdminService = klass("modules/admin/admin.service", "AdminService");
 const AnalyticsController = klass("modules/admin/analytics.controller", "AnalyticsController");
 const LeadRealtimeGateway = klass("modules/lead/realtime/lead-realtime.gateway", "LeadRealtimeGateway");
+const SalesHandoffController = klass("modules/lead/api/sales-handoff.controller", "SalesHandoffController");
+const SalesHandoffService = klass("modules/lead/service/sales-handoff.service", "SalesHandoffService");
 const ContractScanController = klass("modules/contract/api/contract-scan.controller", "ContractScanController");
 const ContractScanService = klass("modules/contract/service/contract-scan.service", "ContractScanService");
 const AnalyticsService = klass("modules/admin/analytics.service", "AnalyticsService");
@@ -63,7 +65,7 @@ const analytics = new AnalyticsService(prisma);
 const repo = Object.assign(new ContractRepository(), { prisma });
 let seq = randomInt(100000000, 800000000);
 let app: INestApplication;
-let expert: number, otherExpert: number, admin: number;
+let expert: number, otherExpert: number, admin: number, director: number;
 const paidAt = "2026-01-31T10:00:00Z";
 const signedAt = "2026-01-30T10:00:00Z";
 function identity(overrides = {}) {
@@ -118,13 +120,23 @@ before(async () => {
   expert = (await user("EXPERT")).id;
   otherExpert = (await user("EXPERT")).id;
   admin = (await user("ADMIN")).id;
+  director = (await user("SALES_DIRECTOR")).id;
   mock.method(S3Client.prototype, "send", async (command: any) => {
     if (command instanceof PutObjectCommand) objects.set(command.input.Key!, command.input.Body as Uint8Array);
     if (command instanceof GetObjectCommand) return { ContentType: "application/pdf", Body: { transformToByteArray: async () => objects.get(command.input.Key!) } };
     return {};
   });
   const module = await Test.createTestingModule({
-    controllers: [ExpertLeadController, ManualContractController, ExpertContractController, ContractController, AdminController, AnalyticsController, ContractScanController],
+    controllers: [
+      ExpertLeadController,
+      ManualContractController,
+      ExpertContractController,
+      ContractController,
+      AdminController,
+      AnalyticsController,
+      ContractScanController,
+      SalesHandoffController,
+    ],
     providers: [
       { provide: PrismaService, useValue: prisma },
       { provide: LeadRealtimeGateway, useValue: realtime },
@@ -133,6 +145,7 @@ before(async () => {
       { provide: AnalyticsService, useValue: analytics },
       { provide: ContractScanService, useValue: scans },
       { provide: LeadContractService, useValue: contracts },
+      { provide: SalesHandoffService, useValue: new SalesHandoffService(prisma, realtime) },
       { provide: ExpertLeadService, useValue: leads },
       { provide: LeadGuestMeetingService, useValue: {} },
       { provide: LeadStudentInvitationService, useValue: invitations },
@@ -206,15 +219,21 @@ test("F07: mixed currency summary and earnings never return an unlabelled combin
   );
 });
 
-test("F08: manual confirmation records signature, first payment and conversion exactly once", async () => {
+test("F08: signature, first payment and approved handoff each record their own event once", async () => {
   const f = await prepare();
   const body = { signedAt, paidAt, amount: 1500000 };
   const result = await http(expert, "post", `${f.path}/confirm`).send(body).expect(201);
   const studentId = result.body.contract.studentId;
-  const events = await prisma.userJourneyEvent.findMany({ where: { userId: studentId } });
+  const readEvents = () => prisma.userJourneyEvent.findMany({ where: { userId: studentId } });
+  assert.deepEqual((await readEvents()).map(event => event.eventType).sort(), ["CONTRACT_SIGNED", "PAYMENT_COMPLETED"]);
+  const approve = () => http(director, "post", `/sales/leads/${f.lead.id}/handoff/approve`).expect(201);
+  const handoff = (await approve()).body;
+  await approve();
+  const events = await readEvents();
   assert.deepEqual(events.map(e => e.eventType).sort(), ["CONTRACT_SIGNED", "LEAD_CONVERTED", "PAYMENT_COMPLETED"]);
   const pay = events.find(e => e.eventType === "PAYMENT_COMPLETED") as any;
   assert.equal(pay.occurredAt.toISOString(), new Date(paidAt).toISOString());
+  assert.equal(events.find(e => e.eventType === "LEAD_CONVERTED")?.occurredAt?.toISOString(), handoff.supportStartedAt);
   const journey = await analytics.getStudentJourney(studentId);
   assert(journey.stageDurations.every((r: any) => r.durationMs === null || r.durationMs >= 0));
 });
@@ -292,7 +311,7 @@ for (const count of [1, 3])
     const c = results[0].body.contract;
     await http(expert, "post", `${f.path}/confirm`).send(body).expect(201);
     let events = await prisma.userJourneyEvent.findMany({ where: { userId: c.studentId } });
-    assert.equal(events.length, 3);
+    assert.equal(events.length, 2);
     const payment = events.find(e => e.eventType === "PAYMENT_COMPLETED")!;
     const student = await prisma.user.findUniqueOrThrow({ where: { id: c.studentId } });
     assert.equal(+payment.occurredAt!, +new Date(paidAt));
@@ -304,6 +323,7 @@ for (const count of [1, 3])
       .expect(200);
     assert(filtered.body.data.some((e: any) => e.studentId === c.studentId && e.occurredAt === new Date(paidAt).toISOString()));
     if (count > 1) {
+      await http(director, "post", `/sales/leads/${f.lead.id}/handoff/approve`).expect(409);
       const before = await analytics.getSummary({});
       const receipt = { paidAt: "2026-02-28T10:00:00Z", amount: 500000 };
       const second = await Promise.all([
@@ -320,9 +340,11 @@ for (const count of [1, 3])
       assert.equal(events.filter(e => e.eventType === "CONTRACT_INSTALLMENT_PAID").length, 1);
       assert.equal(+events.find(e => e.eventType === "CONTRACT_INSTALLMENT_PAID")!.occurredAt!, +new Date(receipt.paidAt));
     }
+    await http(director, "post", `/sales/leads/${f.lead.id}/handoff/approve`).expect(201);
+    assert.equal(await prisma.userJourneyEvent.count({ where: { userId: c.studentId, eventType: "LEAD_CONVERTED" } }), 1);
   });
 
-test("F08: event insertion failure rolls back the account, conversion and receipt; retry records all events", async () => {
+test("F08: event insertion failure rolls back the account and receipt; retry records signature and payment", async () => {
   const f = await prepare();
   const before = await prisma.userJourneyEvent.count();
   await prisma.$executeRawUnsafe(
@@ -341,7 +363,10 @@ test("F08: event insertion failure rolls back the account, conversion and receip
     await prisma.$executeRawUnsafe(`DROP FUNCTION phase2_reject_payment_event()`);
   }
   const result = await http(expert, "post", `${f.path}/confirm`).send({ signedAt, paidAt, amount: 1500000 }).expect(201);
-  assert.equal(await prisma.userJourneyEvent.count({ where: { userId: result.body.contract.studentId } }), 3);
+  assert.deepEqual((await prisma.userJourneyEvent.findMany({ where: { userId: result.body.contract.studentId } })).map(event => event.eventType).sort(), [
+    "CONTRACT_SIGNED",
+    "PAYMENT_COMPLETED",
+  ]);
 });
 
 test("F08: reversed historical chronology gives null durations; legacy events and repeated purchases count a student once", async () => {
