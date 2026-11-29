@@ -120,8 +120,8 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
     return `crm:user:${userId}`;
   }
 
-  emitLeadCreated(lead: unknown) {
-    this.server?.to(UNASSIGNED_ROOM).emit("lead.created", lead);
+  emitLeadCreated(lead: { id: number }) {
+    this.server?.to(UNASSIGNED_ROOM).emit("lead.created", { id: lead.id });
     this.server?.to(UNASSIGNED_ROOM).emit("lead.summary.updated", { reason: "lead.created" });
   }
 

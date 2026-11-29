@@ -38,6 +38,8 @@ export const contractResponse = object(
     paymentType: { type: "string", enum: ["FULL", "INSTALLMENT"], nullable: true },
     installmentCount: nullable(integer),
     manualConfirmedAt: nullable(date),
+    supportStartedAt: nullable(date),
+    supportApprovedByUserId: nullable(integer),
     studentSignedAt: nullable(date),
     expertSignedAt: nullable(date),
     paidAt: nullable(date),

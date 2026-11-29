@@ -1,12 +1,17 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import type { ChangeSalesStageDto } from "../api/dto/sales/change-sales-stage.dto";
+import type { AcceptSalesOfferDto } from "../api/dto/sales/accept-sales-offer.dto";
 import { CreateLeadCallbackDto } from "../api/dto/sales/create-lead-callback.dto";
 import { CreateManualLeadDto } from "../api/dto/sales/create-manual-lead.dto";
-import { SalesLeadQueryDto } from "../api/dto/sales/sales-lead-query.dto";
+import { SalesLeadFiltersDto, SalesLeadQueryDto } from "../api/dto/sales/sales-lead-query.dto";
+import type { CreateSalesTaskDto, SalesTasksQueryDto, UpdateSalesTaskDto } from "../api/dto/sales/sales-task.dto";
 import { UpdateLeadCallbackDto } from "../api/dto/sales/update-lead-callback.dto";
+import { UpdateSalesLeadDto } from "../api/dto/sales/update-sales-lead.dto";
 import { SalesLeadRepository } from "../repository/sales-lead.repository";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 import { LeadIngestionService } from "./lead-ingestion.service";
 import { LeadNotificationService } from "./lead-notification.service";
+import { SALES_CONTACT_CHANNEL_NAMES } from "../domain/lead.constants";
 
 /** Coordinates Sales validation, transactional persistence, and post-commit notifications. */
 @Injectable()
@@ -25,6 +30,40 @@ export class SalesLeadService {
     return result;
   }
 
+  async cities(managerId: number, query: SalesLeadFiltersDto) {
+    return { data: await this.repo.cities(managerId, query) };
+  }
+
+  tasks(managerId: number, query: SalesTasksQueryDto, expert = false) {
+    const from = query.dueFrom === undefined ? undefined : this.taskDate(query.dueFrom);
+    const to = query.dueTo === undefined ? undefined : this.taskDate(query.dueTo);
+    if (from && to && from >= to) throw new BadRequestException("dueTo must be after dueFrom");
+    return this.repo.listTasks(managerId, query, { gte: from, lt: to }, expert);
+  }
+
+  async createTask(managerId: number, leadId: number, dto: CreateSalesTaskDto) {
+    const task = await this.repo.createTask(leadId, managerId, { title: dto.title, dueAt: this.taskDate(dto.dueAt) });
+    this.realtime.emitLeadUpdated(managerId, { id: leadId });
+    return task;
+  }
+
+  async updateTask(managerId: number, leadId: number, taskId: number, dto: UpdateSalesTaskDto, expert = false) {
+    const { title, completed } = dto;
+    const dueAt = dto.dueAt === undefined ? undefined : this.taskDate(dto.dueAt);
+    if (title === undefined && dueAt === undefined && completed === undefined) throw new BadRequestException("Provide title, dueAt or completed");
+    const { task, changed } = await this.repo.updateTask(leadId, managerId, taskId, { title, dueAt, completed }, expert);
+    if (changed) {
+      if (expert) this.realtime.emitExpertLeadUpdated(managerId, leadId);
+      else this.realtime.emitLeadUpdated(managerId, { id: leadId });
+    }
+    return task;
+  }
+
+  async removeTask(managerId: number, leadId: number, taskId: number) {
+    await this.repo.removeTask(leadId, managerId, taskId);
+    this.realtime.emitLeadUpdated(managerId, { id: leadId });
+  }
+
   /** Adds pagination metadata to the manager-scoped lead list. */
   async list(managerId: number, query: SalesLeadQueryDto) {
     const { data, total } = await this.repo.list(managerId, query);
@@ -39,16 +78,48 @@ export class SalesLeadService {
     };
   }
 
-  /** Returns counters using the same visibility rules as the Sales queues. */
+  /** Counts visible Sales deals after excluding open migration reviews. */
   summary(managerId: number) {
     return this.repo.summary(managerId);
   }
 
   /** Returns a visible lead card or hides inaccessible leads behind a not-found response. */
   async detail(managerId: number, leadId: number) {
-    const lead = await this.repo.findVisibleById(leadId, managerId);
+    const lead = (await this.repo.findOwnedDetail(leadId, managerId)) ?? (await this.repo.findUnassignedPreview(leadId));
     if (!lead) throw new NotFoundException("Lead not found");
     return lead;
+  }
+
+  async updateDetails(managerId: number, leadId: number, dto: UpdateSalesLeadDto) {
+    const { lead, changed } = await this.repo.updateDetails(leadId, managerId, dto);
+    if (changed) this.realtime.emitLeadUpdated(managerId, { id: leadId });
+    return lead;
+  }
+
+  async changeStage(managerId: number, leadId: number, dto: ChangeSalesStageDto) {
+    const result = await this.repo.changeStage(leadId, managerId, dto);
+    if (result.changed) {
+      this.realtime.emitLeadUpdated(managerId, { id: leadId });
+      for (const call of result.cancelledExpertCalls) this.realtime.emitExpertCallRemoved(call.expertUserId, call.id);
+      if (result.lead.assignedExpertUserId) this.realtime.emitExpertLeadUpdated(result.lead.assignedExpertUserId, leadId);
+    }
+    return result.lead;
+  }
+
+  async acceptOffer(managerId: number, leadId: number, dto: AcceptSalesOfferDto) {
+    const { lead, changed } = await this.repo.acceptOffer(leadId, managerId, dto, this.taskDate(dto.nextActionAt));
+    if (changed) this.realtime.emitLeadUpdated(managerId, { id: leadId });
+    return lead;
+  }
+
+  async confirmPrepayment(actorId: number, leadId: number, installmentId: string) {
+    const { managerId, changed } = await this.repo.confirmPrepayment(leadId, actorId, installmentId);
+    if (changed && managerId) this.realtime.emitLeadUpdated(managerId, { id: leadId });
+    return { id: leadId, salesStage: "PREPAYMENT_RECEIVED", installmentId };
+  }
+
+  prepayment(actorId: number, leadId: number) {
+    return this.repo.prepayment(leadId, actorId);
   }
 
   /** Claims a lead for Sales and broadcasts the winning manager after the commit. */
@@ -105,15 +176,19 @@ export class SalesLeadService {
     return result.lead;
   }
 
-  /** Checks card visibility before returning its activity history. */
+  /** Activity history is available only to the current owner. */
   async activities(managerId: number, leadId: number) {
-    await this.detail(managerId, leadId);
+    await this.requireOwned(managerId, leadId);
     return this.repo.activities(leadId);
   }
 
   /** Returns the enabled source catalogue used by Sales. */
   sources() {
     return this.repo.sources();
+  }
+
+  channels() {
+    return Object.entries(SALES_CONTACT_CHANNEL_NAMES).map(([code, name]) => ({ code, name }));
   }
 
   /** Checks current Sales ownership before validating a requested action. */
@@ -133,5 +208,11 @@ export class SalesLeadService {
       throw new BadRequestException("scheduledFor must use a 15-minute increment");
     }
     return scheduledFor;
+  }
+
+  private taskDate(value: string) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) throw new BadRequestException("Invalid task date or timezone offset");
+    return date;
   }
 }

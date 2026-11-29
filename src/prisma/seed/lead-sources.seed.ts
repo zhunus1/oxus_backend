@@ -5,6 +5,9 @@ const leadSources = [
   { id: 2, code: "landing-calculator", name: "Landing calculator" },
   { id: 3, code: "office-manual", name: "Office manual entry" },
   { code: "express", name: "express" },
+  { code: "whatsapp", name: "WhatsApp" },
+  { code: "phone-call", name: "Звонок" },
+  { code: "school-base", name: "Школьная база" },
 ];
 
 export async function seedLeadSources() {

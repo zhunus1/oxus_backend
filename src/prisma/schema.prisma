@@ -158,6 +158,38 @@ enum LeadStatus {
   CONVERTED
 }
 
+enum SalesStage {
+  UNPROCESSED
+  ASSIGNED
+  SCHOOL_BASE
+  NO_ANSWER
+  IN_PROGRESS
+  CONSULTATION_SCHEDULED
+  CONSULTATION_COMPLETED
+  POTENTIAL_CLIENT
+  CLOSED_LOST
+  PREPAYMENT_RECEIVED
+}
+
+enum LeadInquiryType {
+  INBOUND
+  SCHOOL_BASE
+}
+
+enum LeadContactChannel {
+  PHONE
+  WHATSAPP
+  EMAIL
+  IN_PERSON
+  OTHER
+}
+
+enum SalesQualification {
+  QUALIFIED
+  NEEDS_CLARIFICATION
+  NOT_QUALIFIED
+}
+
 enum LeadMeetingFormat {
   ONLINE
   OFFICE
@@ -194,6 +226,7 @@ model User {
   middlename  String?
   email       String  @unique
   phoneNumber String? @unique
+  avatarUrl   String? @db.VarChar(2048)
   password    String
 
   roleId Int
@@ -242,8 +275,14 @@ model User {
   leadCallsManaged      LeadExpertCall[]        @relation("LeadCallSalesManager")
   leadCallsAsExpert     LeadExpertCall[]        @relation("LeadCallExpert")
   leadActivities        LeadActivity[]          @relation("LeadActivityActor")
+  leadTasks             LeadTask[]
+  salesWorkdayOverrides SalesWorkdayOverride[]
+  salesMigrationAssignments SalesMigrationReview[] @relation("SalesMigrationReviewer")
+  salesMigrationResolutions SalesMigrationReview[] @relation("SalesMigrationResolver")
+  salesStudentLeads     Lead[]                  @relation("SalesLeadStudent")
   studentContracts      Contract[]              @relation("StudentContracts")
   signedContracts       Contract[]              @relation("ContractSignedBy")
+  approvedSupportContracts Contract[]          @relation("ContractSupportApprover")
   confirmedInstallments ContractInstallment[]
   journeyEvents         UserJourneyEvent[]
 
@@ -1073,6 +1112,9 @@ model Contract {
   paymentType       ContractPaymentType?
   installmentCount  Int?
   manualConfirmedAt DateTime?
+  supportStartedAt  DateTime?
+  supportApprovedByUserId Int?
+  supportApprovedByUser User? @relation("ContractSupportApprover", fields: [supportApprovedByUserId], references: [id], onDelete: SetNull)
   partyDetails      Json?
   scanFileKey       String?
   installments      ContractInstallment[]
@@ -1133,6 +1175,23 @@ model Lead {
 
   status          LeadStatus @default(NEW)
   statusChangedAt DateTime   @default(now())
+  salesStage      SalesStage?
+
+  studentId               Int?
+  student                 User?               @relation("SalesLeadStudent", fields: [studentId], references: [id], onDelete: SetNull)
+  studentName             String?
+  schoolName              String?
+  admissionYear           Int?
+  serviceCode             String?
+  inquiryType             LeadInquiryType?
+  contactChannel          LeadContactChannel?
+  familyInterestConfirmed Boolean?
+  inquiryRequest          String?
+  qualification           SalesQualification?
+  cityOverride            String?
+  gradeOverride           String?
+  targetCountriesOverride Json?
+  branchCode              String?
 
   originSourceId Int        @default(1)
   originSource   LeadSource @relation("LeadOriginSource", fields: [originSourceId], references: [id])
@@ -1162,7 +1221,9 @@ model Lead {
   callbacks        LeadCallback[]
   expertCalls      LeadExpertCall[]
   activities       LeadActivity[]
+  tasks            LeadTask[]
   notificationLogs NotificationLog[]
+  migrationReview  SalesMigrationReview?
 
   // Legacy contact-form fields. The legacy DTO keeps these required for the old API.
   firstName         String?
@@ -1178,10 +1239,67 @@ model Lead {
   deletedAt         DateTime?
 
   @@index([status, assignedSalesManagerId, createdAt])
+  @@index([salesStage, assignedSalesManagerId, createdAt, id], map: "Lead_sales_stage_owner_created_idx")
   @@index([phoneNumber])
+  @@index([assignedSalesManagerId, branchCode])
+  @@index([assignedSalesManagerId, contactChannel])
   @@index([originSourceId, createdAt])
   @@index([assignedExpertUserId, status, createdAt])
   @@index([assignedExpertUserId, statusChangedAt, id])
+  @@unique([studentId, admissionYear, serviceCode])
+}
+
+model SalesMigrationReview {
+  leadId         Int       @id
+  lead           Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  originalStatus LeadStatus
+  reason         String
+  createdAt      DateTime  @default(now())
+  assignedToId   Int?
+  assignedTo     User?     @relation("SalesMigrationReviewer", fields: [assignedToId], references: [id], onDelete: SetNull)
+  resolvedAt     DateTime?
+  resolvedById   Int?
+  resolvedBy     User?     @relation("SalesMigrationResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+  resolvedStage  SalesStage?
+  resolutionNote String?
+
+  @@index([resolvedAt, leadId])
+  @@index([assignedToId, resolvedAt, leadId], map: "SalesMigrationReview_reviewer_status_idx")
+}
+
+model LeadTask {
+  id            Int       @id @default(autoincrement())
+  leadId        Int
+  lead          Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  assigneeId    Int?
+  assignee      User?     @relation(fields: [assigneeId], references: [id], onDelete: SetNull)
+  title         String
+  automationKey String?
+  expertCallId  Int?
+  expertCall    LeadExpertCall? @relation(fields: [expertCallId], references: [id], onDelete: SetNull)
+  dueAt         DateTime
+  completedAt   DateTime?
+  cancelledAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@unique([leadId, automationKey])
+  @@index([assigneeId, dueAt])
+  @@index([expertCallId, cancelledAt])
+}
+
+/// Local calendar date in Asia/Almaty. An override takes precedence over the default Sales shift.
+model SalesWorkdayOverride {
+  managerId        Int
+  manager          User     @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  date             DateTime @db.Date
+  isWorking        Boolean
+  startMinute      Int      @default(585)
+  endMinute        Int      @default(1140)
+  breakStartMinute Int?     @default(780)
+  breakEndMinute   Int?     @default(840)
+
+  @@id([managerId, date])
 }
 
 // Validated identity and terms before an account exists. Original submissions stay intact.
@@ -1272,6 +1390,8 @@ model LeadExpertCall {
 
   startTime     DateTime
   endTime       DateTime
+  reservedUntil DateTime?
+  shortNotice   Boolean  @default(false)
   comment       String?
   format        LeadMeetingFormat      @default(ONLINE)
   officeCode    String?
@@ -1281,6 +1401,8 @@ model LeadExpertCall {
   completedAt   DateTime?
   invitationId  String?                @unique
   invitation    LeadMeetingInvitation? @relation(fields: [invitationId], references: [id])
+  scheduleVersion Int @default(1)
+  tasks LeadTask[]
 
   status          LeadExpertCallStatus @default(REQUESTED)
   responseComment String?

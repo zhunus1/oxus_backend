@@ -3,6 +3,7 @@ import { LeadExpertCallStatus } from "generated/prisma/client";
 import type { PrismaService } from "src/database/prisma.service";
 import type { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 import { LeadExpertCallService } from "./lead-expert-call.service";
+import type { LeadNotificationService } from "./lead-notification.service";
 
 jest.mock("generated/prisma/client", () => ({
   LeadStatus: { NEW: "NEW", CALL_SCHEDULED: "CALL_SCHEDULED" },
@@ -34,7 +35,7 @@ describe("LeadExpertCallService", () => {
     const startTime = new Date();
     startTime.setUTCDate(startTime.getUTCDate() + 2);
     startTime.setUTCHours(10, 0, 0, 0);
-    const dto = { expertUserId: 23, format: "ONLINE" as const, startTime: startTime.toISOString(), endTime: new Date(startTime.getTime() + 1800_000).toISOString() };
+    const dto = { expertUserId: 23, format: "ONLINE" as const, startTime: startTime.toISOString(), endTime: new Date(startTime.getTime() + 3600_000).toISOString() };
     const leadFindFirst = jest.fn();
     const callFindFirst = jest.fn();
     const consultationFindFirst = jest.fn();
@@ -128,6 +129,7 @@ describe("LeadExpertCallService", () => {
     const createdCall = {
       id: 6,
       leadId: 8,
+      scheduleVersion: 1,
       salesManagerId: 17,
       expertUserId: 23,
       startTime,
@@ -153,6 +155,7 @@ describe("LeadExpertCallService", () => {
         create: jest.fn().mockResolvedValue(createdCall),
       },
       leadCallback: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      leadTask: { createMany: jest.fn().mockResolvedValue({ count: 3 }) },
       notificationLog: {
         createMany: jest.fn().mockResolvedValue({ count: 2 }),
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
@@ -163,7 +166,8 @@ describe("LeadExpertCallService", () => {
     const prisma = {
       $transaction: jest.fn().mockImplementation(async operation => operation(tx)),
     } as unknown as PrismaService;
-    const service = new LeadExpertCallService(prisma, realtime);
+    const schedule = jest.fn().mockResolvedValue(undefined);
+    const service = new LeadExpertCallService(prisma, realtime, { schedule } as unknown as LeadNotificationService);
 
     const result = await service.create(17, 8, {
       expertUserId: 23,
@@ -192,6 +196,7 @@ describe("LeadExpertCallService", () => {
     );
     expect(emitExpertCallRequested).toHaveBeenCalledWith(23, createdCall);
     expect(emitNotification).toHaveBeenCalledWith(23, notification);
+    expect(schedule).toHaveBeenCalledTimes(1);
     expect(result).toBe(createdCall);
     expect(tx.notificationLog.createMany).toHaveBeenCalledWith({
       data: expect.arrayContaining([
@@ -305,7 +310,8 @@ describe("LeadExpertCallService", () => {
         update: jest.fn().mockResolvedValue(updated),
       },
       leadActivity: { create: jest.fn().mockResolvedValue({ id: 7 }) },
-      notificationLog: { create: jest.fn().mockResolvedValue(notification) },
+      leadTask: { updateMany: jest.fn().mockResolvedValue({ count: 3 }) },
+      notificationLog: { create: jest.fn().mockResolvedValue(notification), updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
     };
     const prisma = {
       $transaction: jest.fn().mockImplementation(async operation => operation(tx)),

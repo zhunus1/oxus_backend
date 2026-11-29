@@ -35,6 +35,19 @@ describe("LeadRealtimeGateway connection authorization", () => {
 
   afterEach(() => gateway.onModuleDestroy());
 
+  it("only sends the new lead ID to managers in the shared queue", () => {
+    const emit = jest.fn();
+    const to = jest.fn().mockReturnValue({ emit });
+    const realtime = new LeadRealtimeGateway(jwt, prisma);
+    Object.assign(realtime, { server: { to } });
+    const lead = { id: 42, displayName: "Private name", phoneNumber: "+77770000000", submissions: [{ rawPayload: { contact: "Private" } }] };
+
+    realtime.emitLeadCreated(lead);
+
+    expect(to).toHaveBeenCalledWith("sales:unassigned");
+    expect(emit).toHaveBeenCalledWith("lead.created", { id: 42 });
+  });
+
   it("emits translation parameters to the recipient's Sales and Expert rooms", () => {
     const emit = jest.fn();
     const to = jest.fn().mockReturnValue({ emit });

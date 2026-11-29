@@ -19,6 +19,11 @@ const PrismaService = klass("database/prisma.service", "PrismaService");
 const LeadContractService = klass("modules/lead/service/lead-contract.service", "LeadContractService");
 const ExpertLeadService = klass("modules/lead/service/expert-lead.service", "ExpertLeadService");
 const ExpertLeadController = klass("modules/lead/api/expert-lead.controller", "ExpertLeadController");
+const SalesPrepaymentController = klass("modules/lead/api/sales-prepayment.controller", "SalesPrepaymentController");
+const SalesHandoffController = klass("modules/lead/api/sales-handoff.controller", "SalesHandoffController");
+const SalesHandoffService = klass("modules/lead/service/sales-handoff.service", "SalesHandoffService");
+const SalesLeadRepository = klass("modules/lead/repository/sales-lead.repository", "SalesLeadRepository");
+const SalesLeadService = klass("modules/lead/service/sales-lead.service", "SalesLeadService");
 const LeadGuestMeetingService = klass("modules/lead/service/lead-guest-meeting.service", "LeadGuestMeetingService");
 const LeadStudentInvitationService = klass("modules/lead/service/lead-student-invitation.service", "LeadStudentInvitationService");
 const ContractService = klass("modules/contract/service/contract.service", "ContractService");
@@ -103,13 +108,15 @@ before(async () => {
   otherExpert = (await user("EXPERT")).id;
   studentActor = (await user("STUDENT")).id;
   const module = await Test.createTestingModule({
-    controllers: [ExpertLeadController, ManualContractController, ExpertContractController, ContractController],
+    controllers: [ExpertLeadController, ManualContractController, ExpertContractController, ContractController, SalesPrepaymentController, SalesHandoffController],
     providers: [
       { provide: LeadContractService, useValue: contracts },
       { provide: ExpertLeadService, useValue: leads },
       { provide: LeadGuestMeetingService, useValue: {} },
       { provide: LeadStudentInvitationService, useValue: invitations },
       { provide: ManualContractService, useValue: manual },
+      { provide: SalesLeadService, useValue: new SalesLeadService(new SalesLeadRepository(prisma), {}, realtime, {}) },
+      { provide: SalesHandoffService, useValue: new SalesHandoffService(prisma, realtime) },
       { provide: ContractService, useValue: new ContractService(repo, {}, { enqueue() {} }, {}, { logEvent: async () => {} }, realtime) },
       { provide: ExistsValidator, useValue: new ExistsValidator(prisma) },
     ],
@@ -173,7 +180,7 @@ test("missing signature, wrong receipt, future dates and foreign expert cannot c
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: f.lead.id } })).contractId, null);
 });
 
-test("concurrent confirmation creates exactly one account, invitation and package", async () => {
+test("concurrent confirmation creates one account and invitation and leaves support pending", async () => {
   const f = await prepare();
   const body = { signedAt, paidAt, amount: 1500000 };
   const responses = await Promise.all([http(expert, "post", `${f.path}/confirm`).send(body), http(expert, "post", `${f.path}/confirm`).send(body)]);
@@ -182,13 +189,15 @@ test("concurrent confirmation creates exactly one account, invitation and packag
   const { contract, lead } = responses[0].body;
   assert(!("studentOtpHash" in contract));
   assert(!("expertOtpHash" in contract));
-  assert.equal(lead.status, "CONVERTED");
+  assert.equal(lead.status, "CONTRACT_PENDING");
   assert.equal(contract.status, "PAID");
   assert.equal(await prisma.user.count({ where: { email: f.dto.email } }), 1);
   assert.equal(await prisma.leadStudentInvitation.count({ where: { userId: contract.studentId } }), 1);
   const packages = await prisma.studentPackage.findMany({ where: { studentId: contract.studentId } });
-  assert.equal(packages.length, 1);
-  assert.equal(packages[0].totalSlots, 10);
+  assert.equal(packages.length, 0);
+  const portrait = await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: contract.studentId } });
+  assert.equal(portrait.subscription, "FREE");
+  assert.equal(portrait.consultantProfileId, null);
   assert.equal(await prisma.contractInstallment.count({ where: { contractId: contract.id } }), 1);
   const preparedAgain = await http(expert, "post", f.path).send(f.dto).expect(201);
   assert.equal(preparedAgain.body.invitationRequired, true);
@@ -233,6 +242,112 @@ test("installments count actual receipts, preserve dates and mark PAID only afte
     1500000,
   );
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: f.lead.id } })).statusChangedAt.toISOString(), stageDate);
+});
+
+test("only the Sales Director can approve the deal's first positive receipt for kanban", async () => {
+  const [director, manager, admin] = await Promise.all([user("SALES_DIRECTOR"), user("SALES_MANAGER"), user("ADMIN")]);
+  const f = await prepare({ paymentType: "INSTALLMENT", installmentCount: 3 });
+  await prisma.lead.update({ where: { id: f.lead.id }, data: { assignedSalesManagerId: manager.id, salesStage: "POTENTIAL_CLIENT" } });
+  const url = `/sales/leads/${f.lead.id}/prepayment/confirm`;
+  await http(director.id, "post", url).send({ installmentId: randomUUID() }).expect(409);
+  await http(expert, "post", `${f.path}/signature`).send({ signedAt }).expect(201);
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: f.lead.id } })).salesStage, "POTENTIAL_CLIENT");
+  const confirmed = (await http(expert, "post", `${f.path}/confirm`).send({ paidAt, amount: 500000 }).expect(201)).body;
+  assert.equal(confirmed.lead.salesStage, "POTENTIAL_CLIENT");
+  const receipt = confirmed.contract.installments[0];
+  for (const id of [expert, manager.id, admin.id]) await http(id, "post", url).send({ installmentId: receipt.id }).expect(403);
+  const receiptPath = `/sales/leads/${f.lead.id}/prepayment`;
+  await http(manager.id, "get", receiptPath).expect(403);
+  const pending = (await http(director.id, "get", receiptPath).expect(200)).body;
+  assert.equal(pending.installmentId, receipt.id);
+  assert.equal(pending.amount, "500000");
+  assert.equal(pending.currency, "KZT");
+  await http(director.id, "post", url).send({ installmentId: confirmed.contract.installments[1].id }).expect(409);
+  const approve = () => http(director.id, "post", url).send({ installmentId: receipt.id }).expect(201);
+  const responses = await Promise.all([approve(), approve()]);
+  assert.deepEqual(
+    responses.map(response => response.body.salesStage),
+    ["PREPAYMENT_RECEIVED", "PREPAYMENT_RECEIVED"],
+  );
+  const history = await prisma.leadActivity.findMany({ where: { leadId: f.lead.id, type: "LEAD_SALES_STAGE_CHANGED" } });
+  assert.equal(history.length, 1);
+  assert.equal(history[0].actorUserId, director.id);
+  const evidence = (history[0].metadata as any).evidence;
+  assert.equal(evidence.amount, "500000");
+  assert.equal(evidence.paidAt, new Date(paidAt).toISOString());
+  assert.equal(evidence.receiptRecordedByUserId, expert);
+  assert.equal(await prisma.contractInstallment.count({ where: { contractId: confirmed.contract.id, paidAt: { not: null } } }), 1);
+  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: confirmed.contract.id } })).status, "SIGNED");
+});
+
+test("support starts after both signatures, 50 percent and Sales Director approval, exactly once", async () => {
+  const [director, manager] = await Promise.all([user("SALES_DIRECTOR"), user("SALES_MANAGER")]);
+  const f = await prepare({ paymentType: "INSTALLMENT", installmentCount: 3 });
+  await prisma.lead.update({ where: { id: f.lead.id }, data: { assignedSalesManagerId: manager.id, salesStage: "POTENTIAL_CLIENT" } });
+  const handoff = `/sales/leads/${f.lead.id}/handoff`;
+  await http(director.id, "post", `${handoff}/approve`).expect(409);
+  await http(expert, "post", `${f.path}/signature`).send({ signedAt }).expect(201);
+  await http(director.id, "post", `${handoff}/approve`).expect(409);
+  const { contract } = (await http(expert, "post", `${f.path}/confirm`).send({ paidAt, amount: 500000 }).expect(201)).body;
+  const receiptUrl = `/sales/leads/${f.lead.id}/prepayment/confirm`;
+  await http(director.id, "post", receiptUrl).send({ installmentId: contract.installments[0].id }).expect(201);
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: contract.studentId } }), 0);
+  const waiting = (await http(director.id, "get", handoff).expect(200)).body;
+  assert.equal(waiting.salesStage, "PREPAYMENT_RECEIVED");
+  assert.equal(waiting.confirmedPaidAmount, "500000");
+  assert.equal(waiting.requiredAmount, "750000");
+  assert.equal(waiting.ready, false);
+  const unconfirmedId = contract.installments[2].id;
+  await prisma.contractInstallment.update({ where: { id: unconfirmedId }, data: { paidAt: new Date(paidAt) } });
+  assert.equal((await http(director.id, "get", handoff).expect(200)).body.confirmedPaidAmount, "500000");
+  await http(director.id, "post", `${handoff}/approve`).expect(409);
+  await prisma.contractInstallment.update({ where: { id: unconfirmedId }, data: { paidAt: null } });
+  await http(expert, "post", `/contracts/${contract.id}/installments/2/confirm`).send({ paidAt: "2026-02-28T10:00:00Z", amount: 500000 }).expect(201);
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: contract.studentId } }), 0);
+  assert.equal((await http(director.id, "get", handoff).expect(200)).body.ready, true);
+  await http(manager.id, "post", `${handoff}/approve`).expect(403);
+  await http(expert, "post", `${handoff}/approve`).expect(403);
+  const approve = () => http(director.id, "post", `${handoff}/approve`).expect(201);
+  const [first, retry] = await Promise.all([approve(), approve()]);
+  assert(first.body.supportStartedAt);
+  assert.equal(first.body.supportStartedAt, retry.body.supportStartedAt);
+  assert.equal(first.body.supportApprovedByUserId, director.id);
+  const portrait = await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: contract.studentId } });
+  const profile = await prisma.consultantProfile.findUniqueOrThrow({ where: { userId: expert } });
+  assert.equal(portrait.consultantProfileId, profile.id);
+  assert.equal(portrait.subscription, "EXPERT_MENTORSHIP");
+  const packages = await prisma.studentPackage.findMany({ where: { studentId: contract.studentId } });
+  assert.deepEqual(
+    packages.map(pkg => pkg.totalSlots),
+    [10],
+  );
+  const lead = await prisma.lead.findUniqueOrThrow({ where: { id: f.lead.id } });
+  assert.equal(lead.status, "CONVERTED");
+  assert.equal(lead.salesStage, "PREPAYMENT_RECEIVED");
+  assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id, type: "LEAD_CONVERTED" } }), 1);
+});
+
+test("exactly half is sufficient and a historical package is never issued again", async () => {
+  const director = await user("SALES_DIRECTOR");
+  const f = await prepare({ paymentType: "INSTALLMENT", installmentCount: 2 });
+  const { contract } = (await http(expert, "post", `${f.path}/confirm`).send({ signedAt, paidAt, amount: 750000 }).expect(201)).body;
+  const path = `/sales/leads/${f.lead.id}/handoff`;
+  const waiting = (await http(director.id, "get", path).expect(200)).body;
+  assert.equal(waiting.confirmedPaidAmount, waiting.requiredAmount);
+  await prisma.contract.update({ where: { id: contract.id }, data: { expertSignedAt: null } });
+  await http(director.id, "post", `${path}/approve`).expect(409);
+  await prisma.contract.update({ where: { id: contract.id }, data: { expertSignedAt: new Date(signedAt) } });
+  const started = (await http(director.id, "post", `${path}/approve`).expect(201)).body.supportStartedAt;
+  const pkg = await prisma.studentPackage.findFirstOrThrow({ where: { studentId: contract.studentId } });
+  await prisma.studentPackage.update({ where: { id: pkg.id }, data: { usedSlots: 4 } });
+  // A migrated legacy contract has a start timestamp and no retroactive approver.
+  await prisma.contract.update({ where: { id: contract.id }, data: { supportApprovedByUserId: null } });
+  const repeat = (await http(director.id, "post", `${path}/approve`).expect(201)).body;
+  assert.equal(repeat.supportStartedAt, started);
+  assert.equal(repeat.supportApprovedByUserId, null);
+  const saved = await prisma.studentPackage.findUniqueOrThrow({ where: { id: pkg.id } });
+  assert.equal(saved.totalSlots, pkg.totalSlots);
+  assert.equal(saved.usedSlots, 4);
 });
 
 test("Cambridge price and schedule validation", async () => {
@@ -376,7 +491,8 @@ test("historical pending contracts complete manually without recreating users", 
   const lead = await prisma.lead.create({ data: { contractId: c.id, assignedExpertUserId: expert, status: "CONTRACT_PENDING" } });
   await http(expert, "post", `/contracts/${c.id}/manual-signature`).send({ signedAt }).expect(201);
   await http(expert, "post", `/contracts/${c.id}/confirm-manual`).send({ paidAt, amount: 100000 }).expect(201);
-  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).status, "CONVERTED");
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).status, "CONTRACT_PENDING");
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: existing.id } }), 0);
   assert.equal(await prisma.contract.count({ where: { studentId: existing.id } }), 1);
 });
 
@@ -395,13 +511,19 @@ test("expert summary splits signing and signed, preserving the combined legacy t
   assert(summary.body.SIGNING > 0);
   assert(summary.body.SIGNED > 0);
   assert.equal(summary.body.CONTRACTS, summary.body.SIGNING + summary.body.SIGNED);
-  for (const [tab, status] of [
-    ["SIGNING", "CONTRACT_PENDING"],
-    ["SIGNED", "CONVERTED"],
-  ]) {
+  const lists = new Map();
+  for (const tab of ["SIGNING", "SIGNED"]) {
     const list = await http(expert, "get", `/expert/leads?tab=${tab}`).expect(200);
-    assert(list.body.data.every((lead: any) => lead.status === status));
+    assert.equal(list.body.meta.total, summary.body[tab]);
+    lists.set(
+      tab,
+      list.body.data.map((lead: { id: number }) => lead.id),
+    );
   }
+  const ids = lists.get("SIGNED");
+  assert(ids.every((id: number) => !lists.get("SIGNING").includes(id)));
+  const pendingSigned = await prisma.lead.findFirstOrThrow({ where: { id: { in: ids }, status: "CONTRACT_PENDING", contract: { status: { in: ["SIGNED", "PAID"] } } } });
+  assert(ids.includes(pendingSigned.id));
 });
 
 test("historical unsigned contracts retain their amount and currency when setting manual installments", async () => {

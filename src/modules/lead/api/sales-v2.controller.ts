@@ -1,6 +1,6 @@
 import { SalesLeadService } from "../service/sales-lead.service";
 import { Body, Controller, Delete, Get, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
-import { ApiOperation, ApiTags } from "@nestjs/swagger";
+import { ApiCreatedResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import type { UserRequest } from "src/modules/admin/auth/api/dtos/user-request";
 import { JwtAuthGuard } from "src/modules/admin/auth/rbac/auth.guard";
 import { Permissions } from "src/modules/admin/auth/rbac/permissions.decorator";
@@ -8,6 +8,7 @@ import { Roles } from "src/modules/admin/auth/rbac/roles.decorator";
 import { RolesGuard } from "src/modules/admin/auth/rbac/roles.guard";
 import { GetAvailableSlotsDto } from "src/modules/expert-schedule/api/dto/get-available-slots.dto";
 import { LEAD_PERMISSION, SALES_MANAGER_ROLE } from "../domain/lead.constants";
+import { salesLeadTitle, salesQueuePreview } from "../domain/sales-lead-display";
 import { CalculatorQuestionnaireService } from "../service/calculator-questionnaire.service";
 import { ManualLeadV2Service } from "../service/manual-lead-v2.service";
 import { LeadAvailabilityService } from "../service/lead-availability.service";
@@ -46,16 +47,25 @@ export class SalesV2Controller {
   calculate(@Body() dto: CalculatorAnswersDto) {
     return this.calculator.calculate(dto);
   }
-  /** Creates a manual lead that must subsequently be opened and accepted by Sales. */
+  /** Returns a queue preview or the created deal to its owner. */
   @Post("leads")
   @Permissions(LEAD_PERMISSION.CREATE)
   @ApiOperation({
     summary: "Create a manual lead",
     description:
-      "Provide score, percent and universities together to save frontend results without recalculation. Omit all three to retain server calculation. Answers and quizVersion remain validated.",
+      "Provide phone or email. UNPROCESSED creates a shared queue entry; ASSIGNED assigns it to the caller. SCHOOL_BASE requires a school and student name or ID. IN_PROGRESS requires confirmed interest, a request, qualification and a next action with a future deadline. Repeated inquiries for an identified student, admission year and service are recorded on the existing sale. If providing frontend questionnaire results, send score, percent and universities together.",
   })
-  create(@Req() req: UserRequest, @Body() dto: CreateManualLeadV2Dto) {
-    return this.manual.create(req.user.id, dto);
+  @ApiCreatedResponse({
+    description:
+      "Returns { created: true, lead } with a shared queue preview or the caller's deal. A repeat returns { created: false }, with the existing lead ID only for its owner.",
+  })
+  async create(@Req() req: UserRequest, @Body() dto: CreateManualLeadV2Dto) {
+    const result = await this.manual.create(req.user.id, dto);
+    if (!result.created) {
+      return result.lead.assignedSalesManagerId === req.user.id ? { created: false, lead: { id: result.lead.id } } : { created: false };
+    }
+    const { lead } = result;
+    return { created: true, lead: lead.assignedSalesManagerId === req.user.id ? { ...lead, title: salesLeadTitle(lead) } : salesQueuePreview(lead) };
   }
   /** Saves a questionnaire snapshot for the authenticated manager owned lead. */
   @Patch("leads/:id/questionnaire")
@@ -77,12 +87,21 @@ export class SalesV2Controller {
   /** Returns expert-configured slots and their booking availability. */
   @Get("experts/:id/slots")
   @Permissions(LEAD_PERMISSION.READ_EXPERT_SLOTS)
+  @ApiOperation({
+    summary: "List Sales consultation slots",
+    description:
+      "Each slot has a 60-minute client interval and a 15-minute expert reservation after endTime. An available slot beginning in less than four hours requires expert confirmation.",
+  })
   slots(@Param("id", ParseIntPipe) id: number, @Query() query: GetAvailableSlotsDto) {
     return this.availability.slots(id, query);
   }
   /** Creates a copyable invitation before booking the consultation. */
   @Post("leads/:id/meeting-preview")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({
+    summary: "Preview a 60-minute consultation",
+    description: "If requiresExpertConfirmation is true, wait for the expert to confirm before sending the invitation to the family.",
+  })
   preview(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: PreviewLeadMeetingDto) {
     return this.meetings.preview(req.user.id, id, dto);
   }

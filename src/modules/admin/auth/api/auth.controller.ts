@@ -3,7 +3,7 @@ import { AuthService } from "../service/auth.service";
 import { SignInDto } from "../api/dtos/sign-in.dto";
 import { SignUpDto } from "../api/dtos/sign-up.dto";
 import { CheckEmailQueryDto } from "../api/dtos/check-email-query.dto";
-import { ApiOperation } from "@nestjs/swagger";
+import { ApiBearerAuth, ApiOkResponse, ApiOperation } from "@nestjs/swagger";
 import { JwtAuthGuard } from "../rbac/auth.guard";
 import { Public } from "../rbac/public.decorator";
 import type { Response, Request } from "express";
@@ -15,6 +15,8 @@ export class AuthController {
   constructor(private authService: AuthService) {}
 
   @ApiOperation({ description: "Me" })
+  @ApiBearerAuth()
+  @ApiOkResponse({ schema: { type: "object", additionalProperties: true, required: ["avatarUrl"], properties: { avatarUrl: { type: "string", format: "uri", nullable: true } } } })
   @Get("me")
   @UseGuards(JwtAuthGuard)
   me(@Req() req: UserRequest) {

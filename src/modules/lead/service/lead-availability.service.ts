@@ -2,15 +2,15 @@ import { BadRequestException, Injectable, NotFoundException } from "@nestjs/comm
 import { PrismaService } from "src/database/prisma.service";
 import { GetAvailableSlotsDto } from "src/modules/expert-schedule/api/dto/get-available-slots.dto";
 import { getLocalDateParts, incrementCalendarDay, localDateKey, rangesOverlap, zonedLocalToUtc } from "src/common/helpers/timezone";
-import { MEETING_BOOKING_MIN_LEAD_MS } from "src/common/constants/booking.constants";
-import { splitLeadSlots } from "../domain/lead-booking";
+import { isShortNotice, splitLeadSlots } from "../domain/lead-booking";
+import { overlappingLeadCalls } from "../domain/lead-call-reservation";
 
 /** Builds first-consultation availability from expert schedules and existing bookings. */
 @Injectable()
 export class LeadAvailabilityService {
   constructor(private readonly prisma: PrismaService) {}
 
-  /** Returns configured thirty-minute slots with busy and minimum-notice flags in the expert timezone. */
+  /** Returns one-hour client slots with a protected 15-minute buffer in the expert's working windows. */
   async slots(expertUserId: number, dto: GetAvailableSlotsDto) {
     const from = new Date(dto.from);
     const to = new Date(dto.to);
@@ -26,24 +26,27 @@ export class LeadAvailabilityService {
     let day = getLocalDateParts(from, timezone);
     const last = getLocalDateParts(to, timezone);
     const after = incrementCalendarDay(last.year, last.month, last.day);
-    const startTime = { lt: zonedLocalToUtc(after.year, after.month, after.day, 0, timezone) };
-    const endTime = { gt: zonedLocalToUtc(day.year, day.month, day.day, 0, timezone) };
+    const rangeStart = zonedLocalToUtc(day.year, day.month, day.day, 0, timezone);
+    const rangeEnd = zonedLocalToUtc(after.year, after.month, after.day, 0, timezone);
     const [calls, consultations] = await Promise.all([
-      this.prisma.leadExpertCall.findMany({ where: { expertUserId, status: { in: ["REQUESTED", "CONFIRMED"] }, startTime, endTime }, select: { startTime: true, endTime: true } }),
+      this.prisma.leadExpertCall.findMany({
+        where: { expertUserId, ...overlappingLeadCalls(rangeStart, rangeEnd) },
+        select: { startTime: true, endTime: true, reservedUntil: true },
+      }),
       this.prisma.consultation.findMany({
-        where: { consultantProfileId: expert.consultantProfile.id, status: { not: "CANCELLED" }, startTime, endTime },
+        where: { consultantProfileId: expert.consultantProfile.id, status: { not: "CANCELLED" }, startTime: { lt: rangeEnd }, endTime: { gt: rangeStart } },
         select: { startTime: true, endTime: true },
       }),
     ]);
-    const bookings = [...calls, ...consultations];
-    const minStart = Date.now() + MEETING_BOOKING_MIN_LEAD_MS;
-    const slots: { startTime: Date; endTime: Date; available: boolean; reason: string | null }[] = [];
+    const bookings = [...calls.map(call => ({ startTime: call.startTime, endTime: call.reservedUntil ?? call.endTime })), ...consultations];
+    const now = new Date();
+    const slots: { startTime: Date; endTime: Date; reservedUntil: Date; available: boolean; reason: "BUSY" | "PAST" | null; requiresExpertConfirmation: boolean }[] = [];
     while (localDateKey(day) <= localDateKey(last)) {
       for (const schedule of expert.expertSchedules.filter(s => s.dayOfWeek === day.dayOfWeek)) {
         for (const slot of splitLeadSlots(day, schedule.startMinute, schedule.endMinute, timezone)) {
-          const busy = bookings.some(b => rangesOverlap(slot.startTime, slot.endTime, b.startTime, b.endTime));
-          const reason = busy ? "BUSY" : slot.startTime.getTime() < minStart ? "TOO_SOON" : null;
-          slots.push({ ...slot, available: reason === null, reason });
+          const busy = bookings.some(b => rangesOverlap(slot.startTime, slot.reservedUntil, b.startTime, b.endTime));
+          const reason = busy ? "BUSY" : slot.startTime <= now ? "PAST" : null;
+          slots.push({ ...slot, available: reason === null, reason, requiresExpertConfirmation: reason === null && isShortNotice(slot.startTime, now) });
         }
       }
       const next = incrementCalendarDay(day.year, day.month, day.day);

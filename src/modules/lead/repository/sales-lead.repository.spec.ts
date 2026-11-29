@@ -9,8 +9,9 @@ jest.mock("generated/prisma/client", () => ({
   MeetingStatus: { SCHEDULED: "SCHEDULED", CANCELLED: "CANCELLED" },
   Prisma: {
     TransactionIsolationLevel: { Serializable: "Serializable" },
-    sql: jest.fn((strings, ...values) => ({ strings, values })),
-    join: jest.fn(values => values),
+    sql: jest.requireActual("@prisma/client/runtime/client").sqltag,
+    join: jest.requireActual("@prisma/client/runtime/client").join,
+    empty: jest.requireActual("@prisma/client/runtime/client").empty,
   },
 }));
 
@@ -18,10 +19,9 @@ jest.mock("src/database/prisma.service", () => ({ PrismaService: class {} }));
 
 describe("SalesLeadRepository visibility and acceptance", () => {
   const findMany = jest.fn().mockResolvedValue([]);
-  const count = jest.fn().mockResolvedValue(0);
   const queryRaw = jest.fn().mockResolvedValue([]);
   const prisma = {
-    lead: { findMany, count },
+    lead: { findMany },
     $transaction: jest.fn(),
     $queryRaw: queryRaw,
   } as unknown as PrismaService;
@@ -30,13 +30,28 @@ describe("SalesLeadRepository visibility and acceptance", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     findMany.mockResolvedValue([]);
-    count.mockResolvedValue(0);
+    queryRaw.mockReset();
     queryRaw.mockResolvedValue([]);
+  });
+
+  it("returns an anonymized preview for unassigned rows without fetching their questionnaire city", async () => {
+    const createdAt = new Date("2026-01-01");
+    findMany.mockResolvedValue([
+      { id: 8, status: "NEW", assignedSalesManagerId: null, createdAt, displayName: "Private name", phoneNumber: "+77770000000", submissions: [{ id: 13, metrics: {} }] },
+    ]);
+    queryRaw.mockResolvedValueOnce([{ ids: [8], total: 1 }]);
+
+    await expect(repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 })).resolves.toEqual({
+      data: [{ id: 8, status: "NEW", salesStage: "UNPROCESSED", title: "Заявка №8", createdAt }],
+      total: 1,
+    });
+    expect(queryRaw).toHaveBeenCalledTimes(1);
   });
 
   it("adds city without modifying any existing list fields or the original result", async () => {
     const lead = {
       id: 8,
+      assignedSalesManagerId: 17,
       displayName: "Fixture",
       email: null,
       callbacks: [],
@@ -45,75 +60,91 @@ describe("SalesLeadRepository visibility and acceptance", () => {
     };
     const original = structuredClone(lead);
     findMany.mockResolvedValue([lead]);
-    count.mockResolvedValue(1);
-    queryRaw.mockResolvedValue([{ id: 13, answer: { answerText: "  Алматы  " }, locale: "ru" }]);
+    queryRaw.mockResolvedValueOnce([{ ids: [8], total: 1 }]).mockResolvedValueOnce([{ id: 13, city: "Алматы", locale: "ru" }]);
     const result = await repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 });
-    expect(result).toEqual({ data: [{ ...original, city: "Алматы" }], total: 1 });
+    expect(result).toEqual({
+      data: [{ ...original, title: "Fixture", city: "Алматы", grade: null, targetCountryIds: [], nextTask: null, taskProgress: { completed: 0, total: 0 } }],
+      total: 1,
+    });
     expect(lead).toEqual(original);
   });
 
   it("returns null without a city query when a lead has no submission", async () => {
-    findMany.mockResolvedValue([{ id: 8, submissions: [] }]);
-    count.mockResolvedValue(1);
-    await expect(repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 })).resolves.toEqual({ data: [{ id: 8, submissions: [], city: null }], total: 1 });
-    expect(queryRaw).not.toHaveBeenCalled();
+    findMany.mockResolvedValue([{ id: 8, assignedSalesManagerId: 17, displayName: "Нужно изменить имя", submissions: [] }]);
+    queryRaw.mockResolvedValueOnce([{ ids: [8], total: 1 }]);
+    await expect(repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 })).resolves.toEqual({
+      data: [
+        {
+          id: 8,
+          assignedSalesManagerId: 17,
+          displayName: "Нужно изменить имя",
+          submissions: [],
+          title: "Заявка №8",
+          city: null,
+          grade: null,
+          targetCountryIds: [],
+          nextTask: null,
+          taskProgress: { completed: 0, total: 0 },
+        },
+      ],
+      total: 1,
+    });
+    expect(queryRaw).toHaveBeenCalledTimes(2);
   });
 
-  it("shows only unassigned or own leads in the NEW queue", async () => {
+  it("hydrates the selected page only for own leads and rows still in the unassigned queue", async () => {
+    queryRaw.mockResolvedValueOnce([{ ids: [8, 10], total: 2 }]);
     await repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 });
 
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          status: LeadStatus.NEW,
-          OR: [{ assignedSalesManagerId: null }, { assignedSalesManagerId: 17 }],
-        }),
-      }),
-    );
-  });
-
-  it("shows only the current manager's non-new leads", async () => {
-    await repository.list(17, { status: LeadStatus.RECALL, page: 1, limit: 10 });
-
-    expect(findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({
-          status: LeadStatus.RECALL,
-          assignedSalesManagerId: 17,
-        }),
-      }),
-    );
-  });
-
-  it("searches normalized phones even when the manager enters formatted digits", async () => {
-    await repository.list(17, { status: LeadStatus.NEW, search: "+7 777", page: 1, limit: 10 });
-
-    expect(findMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: expect.objectContaining({
-          AND: [
-            {
-              OR: expect.arrayContaining([{ phoneNumber: { contains: "7777" } }]),
-            },
+          id: { in: [8, 10] },
+          OR: [
+            { assignedSalesManagerId: 17 },
+            expect.objectContaining({ assignedSalesManagerId: null, status: LeadStatus.NEW, NOT: { migrationReview: { is: { resolvedAt: null } } } }),
           ],
         }),
       }),
     );
   });
 
+  it("preserves the total when the requested page is empty", async () => {
+    queryRaw.mockResolvedValueOnce([{ ids: [], total: 1 }]);
+    await expect(repository.list(17, { status: LeadStatus.RECALL, page: 2, limit: 10 })).resolves.toEqual({ data: [], total: 1 });
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it("searches normalized phones even when the manager enters formatted digits", async () => {
+    queryRaw.mockResolvedValueOnce([{ ids: [], total: 0 }]);
+    await repository.list(17, { status: LeadStatus.NEW, search: "+7 777", page: 1, limit: 10 });
+    const [sql] = queryRaw.mock.calls[0];
+    expect(sql.sql).toContain("strpos(lead.phone_number, ?)");
+    expect(sql.values).toContain("7777");
+  });
+
   it("claims a lead with one conditional update and loses cleanly on a race", async () => {
     const tx = {
-      lead: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      lead: { findFirst: jest.fn().mockResolvedValue({ acceptedAt: null }), updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       leadActivity: { create: jest.fn() },
+      leadTask: { upsert: jest.fn() },
     };
     (prisma.$transaction as jest.Mock).mockImplementation(async operation => operation(tx));
 
     await expect(repository.accept(8, 17)).resolves.toBeNull();
     expect(tx.lead.updateMany).toHaveBeenCalledWith({
-      where: { id: 8, status: LeadStatus.NEW, assignedSalesManagerId: null, deletedAt: null },
-      data: { assignedSalesManagerId: 17, acceptedAt: expect.any(Date) },
+      where: expect.objectContaining({
+        id: 8,
+        status: LeadStatus.NEW,
+        assignedSalesManagerId: null,
+        deletedAt: null,
+        acceptedAt: null,
+        NOT: { migrationReview: { is: { resolvedAt: null } } },
+      }),
+      data: { assignedSalesManagerId: 17, acceptedAt: expect.any(Date), salesStage: "ASSIGNED" },
     });
     expect(tx.leadActivity.create).not.toHaveBeenCalled();
+    expect(tx.leadTask.upsert).not.toHaveBeenCalled();
   });
 
   it("returns a finalized callback to NEW while retaining ownership", async () => {

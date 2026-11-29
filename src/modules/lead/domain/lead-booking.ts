@@ -1,39 +1,43 @@
 import { BadRequestException } from "@nestjs/common";
 import { getLocalDateParts, zonedLocalToUtc } from "src/common/helpers/timezone";
+import { MEETING_BOOKING_MIN_LEAD_MS } from "src/common/constants/booking.constants";
 
-export const LEAD_SLOT_MINUTES = 30;
-export const LEAD_DAY_START = 9 * 60;
-export const LEAD_DAY_END = 17 * 60 + 30;
+const CONSULTATION_MINUTES = 60;
+const BOOKING_STEP_MINUTES = 15;
+const BRIEF_BUFFER_MINUTES = 15;
 
-/** Requires a thirty-minute first consultation on half-hour boundaries between 09:00 and 17:30 local time. */
+export function expertReservedUntil(endTime: Date) {
+  return new Date(endTime.getTime() + BRIEF_BUFFER_MINUTES * 60_000);
+}
+
+export function isShortNotice(startTime: Date, now: Date) {
+  return startTime.getTime() - now.getTime() < MEETING_BOOKING_MIN_LEAD_MS;
+}
+
 export function assertLeadBookingTime(startTime: Date, endTime: Date, timezone: string) {
   const start = getLocalDateParts(startTime, timezone);
-  const end = getLocalDateParts(endTime, timezone);
   if (
-    endTime.getTime() - startTime.getTime() !== LEAD_SLOT_MINUTES * 60_000 ||
+    endTime.getTime() - startTime.getTime() !== CONSULTATION_MINUTES * 60_000 ||
     startTime.getUTCSeconds() !== 0 ||
     startTime.getUTCMilliseconds() !== 0 ||
-    start.minuteOfDay % LEAD_SLOT_MINUTES !== 0 ||
-    start.minuteOfDay < LEAD_DAY_START ||
-    end.minuteOfDay > LEAD_DAY_END ||
-    start.year !== end.year ||
-    start.month !== end.month ||
-    start.day !== end.day
+    start.minuteOfDay % BOOKING_STEP_MINUTES !== 0
   ) {
-    throw new BadRequestException("First consultations require a 30-minute slot between 09:00 and 17:30 in the expert timezone");
+    throw new BadRequestException("Sales consultations require 60 minutes, starting on a 15-minute boundary in the expert timezone");
   }
 }
 
-/** Splits configured working hours into complete half-hour consultation slots within the allowed day. */
+/** Returns possible start times, each with enough room for the consultation and the expert's brief. */
 export function splitLeadSlots(day: { year: number; month: number; day: number }, startMinute: number, endMinute: number, timezone: string) {
-  const result: { startTime: Date; endTime: Date }[] = [];
-  const from = Math.ceil(Math.max(startMinute, LEAD_DAY_START) / LEAD_SLOT_MINUTES) * LEAD_SLOT_MINUTES;
-  const to = Math.min(endMinute, LEAD_DAY_END);
-  for (let minute = from; minute + LEAD_SLOT_MINUTES <= to; minute += LEAD_SLOT_MINUTES) {
-    result.push({
-      startTime: zonedLocalToUtc(day.year, day.month, day.day, minute, timezone),
-      endTime: zonedLocalToUtc(day.year, day.month, day.day, minute + LEAD_SLOT_MINUTES, timezone),
-    });
+  const result: { startTime: Date; endTime: Date; reservedUntil: Date }[] = [];
+  const windowEnd = zonedLocalToUtc(day.year, day.month, day.day, endMinute, timezone);
+  const from = Math.ceil(startMinute / BOOKING_STEP_MINUTES) * BOOKING_STEP_MINUTES;
+  for (let minute = from; minute < endMinute; minute += BOOKING_STEP_MINUTES) {
+    const startTime = zonedLocalToUtc(day.year, day.month, day.day, minute, timezone);
+    const localStart = getLocalDateParts(startTime, timezone);
+    if (localStart.minuteOfDay !== minute) continue; // This wall-clock time can be skipped when clocks move forward.
+    const endTime = new Date(startTime.getTime() + CONSULTATION_MINUTES * 60_000);
+    const reservedUntil = expertReservedUntil(endTime);
+    if (reservedUntil <= windowEnd) result.push({ startTime, endTime, reservedUntil });
   }
   return result;
 }

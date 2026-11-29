@@ -22,6 +22,7 @@ const suites = [
   "lead-call-notifications.test.ts",
   "lead-status-migration.test.ts",
   "lead-source-migration.test.ts",
+  "sales-historical-migration.test.ts",
   "country-migration.test.ts",
   "express-lead-http.test.ts",
   "manual-lead-metrics-http.test.ts",
@@ -31,21 +32,24 @@ const suites = [
   "document-observation.test.ts",
 ];
 const admin = new Client({ connectionString: base.toString() });
-await withCleanup(async () => {
-  await admin.connect();
-  console.log("\nIntegration suite: test-runner.test.mjs");
-  runCommand(["--test", "test/test-runner.test.mjs"], environment);
-  runCommand(["--test", "test/document-observation-cli.test.mjs"], environment);
-  for (const suite of suites) {
-    await withDisposableDatabase(admin, base, "oxus_ci", async url => {
-      const env = testChildEnvironment(url, environment);
-      console.log(`\nIntegration suite: ${suite}`);
-      runCommand(["node_modules/prisma/build/index.js", "migrate", "deploy"], env);
-      runCommand(["node_modules/prisma/build/index.js", "migrate", "diff", "--from-config-datasource", "--to-schema", "src/prisma/schema.prisma", "--exit-code"], env);
-      runCommand(["--import", "tsx", ...(suite.endsWith(".test.ts") ? ["--test", "--test-concurrency=1"] : []), `test/${suite}`], env);
-    });
-  }
-  // This suite owns its baseline-before/after database; an outer migrated DB would be redundant.
-  console.log("\nIntegration suite: document-schema-migration.test.ts");
-  runCommand(["--import", "tsx", "--test", "--test-concurrency=1", "test/document-schema-migration.test.ts"], environment);
-}, () => admin.end());
+await withCleanup(
+  async () => {
+    await admin.connect();
+    console.log("\nIntegration suite: test-runner.test.mjs");
+    runCommand(["--test", "test/test-runner.test.mjs"], environment);
+    runCommand(["--test", "test/document-observation-cli.test.mjs"], environment);
+    for (const suite of suites) {
+      await withDisposableDatabase(admin, base, "oxus_ci", async url => {
+        const env = testChildEnvironment(url, environment);
+        console.log(`\nIntegration suite: ${suite}`);
+        runCommand(["node_modules/prisma/build/index.js", "migrate", "deploy"], env);
+        runCommand(["node_modules/prisma/build/index.js", "migrate", "diff", "--from-config-datasource", "--to-schema", "src/prisma/schema.prisma", "--exit-code"], env);
+        runCommand(["--import", "tsx", ...(suite.endsWith(".test.ts") ? ["--test", "--test-concurrency=1"] : []), `test/${suite}`], env);
+      });
+    }
+    // This suite owns its baseline-before/after database; an outer migrated DB would be redundant.
+    console.log("\nIntegration suite: document-schema-migration.test.ts");
+    runCommand(["--import", "tsx", "--test", "--test-concurrency=1", "test/document-schema-migration.test.ts"], environment);
+  },
+  () => admin.end(),
+);

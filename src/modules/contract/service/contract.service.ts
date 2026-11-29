@@ -67,7 +67,7 @@ export class ContractService {
     }
   }
 
-  /** Verifies the student signing code and applies CRM conversion through the transactional repository. */
+  /** Verifies the student signing code and records the signature. */
   async signByStudent(contractId: string, userId: number, dto: SignStudentContractDto) {
     try {
       const contract = await this.repo.findStudentSigningCredentials(contractId);

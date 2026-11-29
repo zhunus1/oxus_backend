@@ -23,6 +23,7 @@ const permissions = [
   { preferredId: 16, name: "Manage Own Sales Leads", code: "SALES_LEADS_MANAGE_OWN", description: "Работа только со своими лидами" },
   { preferredId: 17, name: "View Expert Availability", code: "SALES_EXPERTS_READ_SLOTS", description: "Просмотр свободных слотов экспертов" },
   { preferredId: 18, name: "View Sales Notifications", code: "SALES_NOTIFICATIONS_READ", description: "Просмотр уведомлений Sales Manager" },
+  { preferredId: 20, name: "Review Sales migration", code: "SALES_LEADS_REVIEW_MIGRATION", description: "Проверка переноса исторических сделок" },
   // Expert
   { preferredId: 19, name: "Respond to Lead Calls", code: "EXPERT_LEAD_CALLS_RESPOND", description: "Работа с запросами на созвон от Sales Manager" },
 ];
@@ -36,10 +37,17 @@ const salesManagerPermissionCodes = [
   "SALES_LEADS_MANAGE_OWN",
   "SALES_EXPERTS_READ_SLOTS",
   "SALES_NOTIFICATIONS_READ",
+  "SALES_LEADS_REVIEW_MIGRATION",
 ];
 
 const roles = [
-  { preferredId: 1, name: "Admin", code: "ADMIN", description: "Полный доступ (Режим Бога)", permissionCodes: permissions.map(item => item.code) },
+  {
+    preferredId: 1,
+    name: "Admin",
+    code: "ADMIN",
+    description: "Полный доступ (Режим Бога)",
+    permissionCodes: permissions.filter(item => item.code !== "SALES_LEADS_REVIEW_MIGRATION").map(item => item.code),
+  },
   { preferredId: 2, name: "Expert", code: "EXPERT", description: "Эксперт-консультант", permissionCodes: consultantPermissionCodes },
   { preferredId: 3, name: "Student", code: "STUDENT", description: "Студент ВУЗа", permissionCodes: studentPermissionCodes },
   { preferredId: 4, name: "Schoolboy", code: "SCHOOLBOY", description: "Ученик школы", permissionCodes: studentPermissionCodes },

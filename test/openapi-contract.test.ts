@@ -253,10 +253,82 @@ test("manual lead writes expose optional frontend metrics while preview keeps it
       assert.ok(!dto.required?.includes(field));
     }
   }
+  const quickCreate = doc.components.schemas.CreateManualLeadV2Dto;
+  assert.equal(quickCreate.properties.salesStage.default, "UNPROCESSED");
+  assert.deepEqual(quickCreate.properties.salesStage.enum, ["UNPROCESSED", "ASSIGNED", "SCHOOL_BASE", "IN_PROGRESS"]);
+  assert.ok(!quickCreate.required?.includes("phone"));
+  assert.ok(!quickCreate.required?.includes("email"));
   assert.match(operation("/sales/v2/leads", "post").description, /together/);
   assert.match(operation("/sales/v2/leads/{id}/questionnaire", "patch").requestBody.content["application/json"].schema.$ref, /SaveCalculatorAnswersDto$/);
   assert.ok(!doc.components.schemas.CalculatorAnswersDto.properties.score);
 });
+
+test("Sales documents the city and branch filters and the owned-deal edit", () => {
+  for (const path of ["/sales/leads", "/sales/leads/cities"]) {
+    const parameters = operation(path).parameters.map((parameter: { name: string }) => parameter.name);
+    for (const filter of ["city", "branchCode", "status", "salesStage", "search", "source", "contactChannel"]) assert.ok(parameters.includes(filter));
+  }
+  const edit = operation("/sales/leads/{id}", "patch");
+  assert.match(edit.requestBody.content["application/json"].schema.$ref, /UpdateSalesLeadDto$/);
+  const dto = doc.components.schemas.UpdateSalesLeadDto.properties;
+  assert.equal(dto.city.nullable, true);
+  assert.equal(dto.grade.nullable, true);
+  assert.deepEqual(dto.branchCode.enum, ["almaty", "shymkent"]);
+  assert.ok(!dto.salesStage);
+});
+
+test("profile avatar and Sales catalogs advertise nullable avatars and separate source and channel codes", () => {
+  assert.equal(schema("/auth/me").properties.avatarUrl.nullable, true);
+  assert.equal(doc.components.schemas.UpdateUserDto.properties.avatarUrl.format, "uri");
+  assert.ok(doc.components.schemas.CreateManualLeadV2Dto.properties.source.enum.includes("school-base"));
+  assert.ok(doc.components.schemas.CreateManualLeadV2Dto.properties.contactChannel.enum.includes("PHONE"));
+  assert.equal(doc.components.schemas.UpdateSalesLeadDto.properties.contactChannel.nullable, true);
+  assert.ok(schema("/sales/lead-channels").items.properties.code.enum.includes("WHATSAPP"));
+});
+
+test("Sales documents task list filters, manual creation, completion and deletion", () => {
+  const parameters = operation("/sales/tasks").parameters.map((parameter: { name: string }) => parameter.name);
+  for (const filter of ["dueFrom", "dueTo", "completed", "page", "limit"]) assert.ok(parameters.includes(filter));
+  const create = operation("/sales/leads/{id}/tasks", "post");
+  const update = operation("/sales/leads/{id}/tasks/{taskId}", "patch");
+  assert.match(create.requestBody.content["application/json"].schema.$ref, /CreateSalesTaskDto$/);
+  assert.match(update.requestBody.content["application/json"].schema.$ref, /UpdateSalesTaskDto$/);
+  assert.deepEqual(doc.components.schemas.CreateSalesTaskDto.required.sort(), ["dueAt", "title"]);
+  assert.equal(doc.components.schemas.CreateSalesTaskDto.properties.dueAt.format, "date-time");
+  assert.equal(doc.components.schemas.UpdateSalesTaskDto.properties.completed.type, "boolean");
+  assert.ok(operation("/sales/leads/{id}/tasks/{taskId}", "delete").responses[204]);
+});
+test("Sales documents the commercial stage move separately from profile edits", () => {
+  const move = operation("/sales/leads/{id}/stage", "patch");
+  assert.match(move.requestBody.content["application/json"].schema.$ref, /ChangeSalesStageDto$/);
+  const dto = doc.components.schemas.ChangeSalesStageDto;
+  assert.deepEqual(dto.required, ["salesStage"]);
+  assert.equal(dto.properties.expectedStage.nullable, true);
+  assert.ok(dto.properties.salesStage.enum.includes("IN_PROGRESS"));
+  const profile = doc.components.schemas.UpdateSalesLeadDto.properties;
+  assert.equal(profile.familyInterestConfirmed.type, "boolean");
+  assert.equal(profile.inquiryRequest.type, "string");
+  assert.ok(profile.qualification.enum.includes("QUALIFIED"));
+});
+
+test("Sales documents agreed offers and the director's receipt approval", () => {
+  const offer = operation("/sales/leads/{id}/offer/accept", "post");
+  assert.match(offer.requestBody.content["application/json"].schema.$ref, /AcceptSalesOfferDto$/);
+  const receipt = operation("/sales/leads/{id}/prepayment");
+  const approve = operation("/sales/leads/{id}/prepayment/confirm", "post");
+  assert.ok(receipt.security.some((item: object) => Object.hasOwn(item, "bearer")));
+  assert.match(approve.requestBody.content["application/json"].schema.$ref, /ConfirmSalesPrepaymentDto$/);
+  assert.equal(doc.components.schemas.ConfirmSalesPrepaymentDto.properties.installmentId.format, "uuid");
+});
+
+test("Sales documents director handoff and contract activation fields", () => {
+  const path = "/sales/leads/{id}/handoff";
+  for (const flow of [operation(path), operation(`${path}/approve`, "post")]) assert.ok(flow.security.some((item: object) => Object.hasOwn(item, "bearer")));
+  const contract = schema("/expert/leads/{id}/contract/confirm", "post", "201").properties.contract.properties;
+  assert.ok(contract.supportStartedAt.nullable);
+  assert.ok(contract.supportApprovedByUserId.nullable);
+});
+
 test("Express public submission documents its student form and idempotency response", () => {
   const op = operation("/public/lead-sources/express/submissions", "post");
   assert.ok(!op.security?.length);

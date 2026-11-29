@@ -13,4 +13,8 @@ describe("office city policy", () => {
   it("does not interpret arbitrary source JSON as calculator data", () => {
     expect(() => assertLeadOfficeCity({ ...submission("other"), schemaVersion: "partner-v1" }, "almaty")).not.toThrow();
   });
+  it("checks the manager's corrected city when present", () => {
+    expect(() => assertLeadOfficeCity(submission("almaty"), "shymkent", "ШЫМКЕНТ")).not.toThrow();
+    expect(() => assertLeadOfficeCity(submission("almaty"), "almaty", "Костанай")).toThrow();
+  });
 });

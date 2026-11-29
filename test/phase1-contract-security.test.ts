@@ -441,7 +441,19 @@ test("F02: historical SUCCESS is never re-granted; valid in-flight manual receip
   await callback(body).expect(200);
   assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: result.body.contract.id } })).status, "SIGNED");
   assert.equal(await prisma.contractInstallment.count({ where: { contractId: result.body.contract.id, paidAt: { not: null } } }), 1);
-  assert.equal((await prisma.studentPackage.findFirstOrThrow({ where: { studentId: transaction.userId } })).totalSlots, 10);
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: transaction.userId } }), 0);
+});
+
+test("F02: an in-flight legacy gateway payment cannot start support for a linked Sales deal", async () => {
+  const f = await legacyPayment();
+  await prisma.lead.create({ data: { contractId: f.contract.id, assignedExpertUserId: expert, status: "CONTRACT_PENDING" } });
+  const body = signedCallback(f.transaction.id);
+  await callback(body).expect(200);
+  await callback(body).expect(200);
+  assert.equal((await prisma.transaction.findUniqueOrThrow({ where: { id: f.transaction.id } })).status, "SUCCESS");
+  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: f.contract.id } })).status, "SIGNED");
+  assert.equal((await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: f.student.id } })).subscription, "FREE");
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: f.student.id } }), 0);
 });
 
 test("F03: CRM and non-CRM owners can operate; foreign experts cannot sign, confirm or upload scans", async () => {

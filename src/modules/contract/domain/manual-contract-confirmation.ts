@@ -1,7 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
 import { Prisma } from "generated/prisma/client";
-import { leadStatusUpdate } from "src/modules/lead/domain/lead-status";
-import { TIER_SLOTS } from "src/modules/studentportrait/domain/contract-benefits";
 import { ConfirmManualContractDto } from "../api/dto/manual-contract.dto";
 import { commercialTerms, installmentSchedule, pastPaymentDate } from "./manual-contract";
 import { assertHistoricalBenefits } from "./historical-contract-benefits";
@@ -9,6 +7,7 @@ import { assertContractAccess } from "./contract-access";
 import { contractJourneyMilestone } from "./contract-journey";
 import { contractInternalOmit } from "./contract-read";
 import { USER_JOURNEY_EVENT } from "src/modules/user-journey/user-journey.constants";
+import { grantContractBenefits } from "./grant-contract-benefits";
 
 export const manualContractRead = {
   include: { installments: { orderBy: { number: "asc" } } },
@@ -42,7 +41,7 @@ export async function confirmManualContract(tx: Prisma.TransactionClient, id: st
     return contract;
   }
   if (contract.status === "PAID") throw new ConflictException("This historical contract is already fully paid");
-  if (contract.status === "SIGNED") await assertHistoricalBenefits(tx, contract, portrait);
+  if (contract.status === "SIGNED" && (!lead || lead.status === "CONVERTED" || contract.supportStartedAt)) await assertHistoricalBenefits(tx, contract, portrait);
   if (lead && !["CONTRACT_PENDING", "CONVERTED"].includes(lead.status)) throw new ConflictException("Lead is not awaiting contract confirmation");
   const signature = dto.signedAt ?? contract.studentSignedAt;
   if (!signature) throw new BadRequestException("Confirm the manual signature first");
@@ -62,28 +61,7 @@ export async function confirmManualContract(tx: Prisma.TransactionClient, id: st
       ...(index === 0 ? { paidAt, confirmedAt: now, confirmedByUserId: actorId } : {}),
     })),
   });
-  // Historical SIGNED passed the observable-benefits guard; never grant again here.
-  if (contract.status !== "SIGNED") {
-    await tx.studentPortrait.upsert({
-      where: { userId: contract.studentId },
-      create: { userId: contract.studentId, subscription: contract.subscriptionTier, consultantProfileId: expert?.id },
-      update: { subscription: contract.subscriptionTier, ...(expert ? { consultantProfileId: expert.id } : {}) },
-    });
-    const totalSlots = TIER_SLOTS[contract.subscriptionTier];
-    if (totalSlots && expert)
-      await tx.studentPackage.upsert({
-        where: { studentId_expertId: { studentId: contract.studentId, expertId: expert.id } },
-        create: { studentId: contract.studentId, expertId: expert.id, totalSlots },
-        update: { totalSlots: { increment: totalSlots } },
-      });
-  }
-  if (lead && lead.status !== "CONVERTED") {
-    await tx.lead.update({ where: { id: lead.id }, data: { ...leadStatusUpdate(lead.status, "CONVERTED"), convertedAt: now } });
-    await tx.leadActivity.create({
-      data: { leadId: lead.id, actorUserId: actorId, type: "LEAD_CONVERTED", metadata: { contractId: id, studentId: contract.studentId, manual: true } },
-    });
-    await contractJourneyMilestone(tx, contract.studentId, USER_JOURNEY_EVENT.LEAD_CONVERTED, now, { leadId: lead.id, contractId: id, actorUserId: actorId, manual: true });
-  }
+  if (!lead && contract.status !== "SIGNED") await grantContractBenefits(tx, contract, expert?.id);
   await contractJourneyMilestone(tx, contract.studentId, USER_JOURNEY_EVENT.CONTRACT_SIGNED, signedAt, { contractId: id, actorUserId: actorId, manual: true });
   await contractJourneyMilestone(tx, contract.studentId, USER_JOURNEY_EVENT.PAYMENT_COMPLETED, paidAt, {
     contractId: id,

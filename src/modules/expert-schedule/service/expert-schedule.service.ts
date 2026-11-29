@@ -132,6 +132,7 @@ export class ExpertScheduleService {
         this.repo.findConsultationsForExpertInRange(consultantProfile.id, bookingRangeStart, bookingRangeEnd),
         this.repo.findLeadCallsForExpertInRange(expertUserId, bookingRangeStart, bookingRangeEnd),
       ]);
+      const bookings = [...bookedConsultations, ...bookedLeadCalls.map(call => ({ startTime: call.startTime, endTime: call.reservedUntil ?? call.endTime }))];
 
       const result: AvailableSlotEntity[] = [];
       const seenDays = new Set<string>();
@@ -158,7 +159,7 @@ export class ExpertScheduleService {
               continue;
             }
 
-            const isBooked = [...bookedConsultations, ...bookedLeadCalls].some(booking => rangesOverlap(slotStart, slotEnd, booking.startTime, booking.endTime));
+            const isBooked = bookings.some(booking => rangesOverlap(slotStart, slotEnd, booking.startTime, booking.endTime));
 
             if (!isBooked) {
               result.push(

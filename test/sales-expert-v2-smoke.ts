@@ -11,6 +11,7 @@ import { LeadExpertCallService } from "../src/modules/lead/service/lead-expert-c
 import { LeadAvailabilityService } from "../src/modules/lead/service/lead-availability.service";
 import { ExpertLeadService } from "../src/modules/lead/service/expert-lead.service";
 import { LeadContractService } from "../src/modules/lead/service/lead-contract.service";
+import { SalesHandoffService } from "../src/modules/lead/service/sales-handoff.service";
 import { LeadGuestMeetingService } from "../src/modules/lead/service/lead-guest-meeting.service";
 import { LeadStudentInvitationService } from "../src/modules/lead/service/lead-student-invitation.service";
 import { ContractRepository } from "../src/modules/contract/repository/contract.repository";
@@ -75,6 +76,7 @@ async function main() {
   const createUser = async (code: string, name: string) =>
     prisma.user.create({ data: { firstname: name, lastname: "Smoke", email: `${run}-${name}@example.test`, password: "unused-test-hash", role: { connect: { code } } } });
   const manager = await createUser("SALES_MANAGER", "sales");
+  const director = await createUser("SALES_DIRECTOR", "director");
   const otherManager = await createUser("SALES_MANAGER", "other-sales");
   const expert = await createUser("EXPERT", "expert");
   const otherExpert = await createUser("EXPERT", "other-expert");
@@ -84,13 +86,14 @@ async function main() {
   start.setUTCHours(4, 0, 0, 0);
   await prisma.expertSchedule.create({ data: { expertId: expert.id, dayOfWeek: getLocalDateParts(start, "Asia/Almaty").dayOfWeek, startMinute: 9 * 60, endMinute: 17 * 60 + 30 } });
   const draft = { name: "Parent Smoke", phone: "+77770000001", email: `${run}-parent@example.test`, role: "parent" as const, locale: "ru" as const, answers: [] };
-  const invalid = plainToInstance(CreateManualLeadV2Dto, { ...draft, email: undefined });
-  assert((await validate(invalid)).some(e => e.property === "email"));
+  assert.equal((await validate(plainToInstance(CreateManualLeadV2Dto, { ...draft, email: undefined }))).length, 0);
   assert.equal((await validate(plainToInstance(CreateManualLeadV2Dto, draft))).length, 0);
-  const { lead } = await manual.create(manager.id, draft);
+  const result = await manual.create(manager.id, draft);
+  assert(result.created);
+  const { lead } = result;
   assert.equal(lead.status, "NEW");
   assert.equal(lead.assignedSalesManagerId, null);
-  checked("manual parent lead: mandatory email, partial questionnaire, separate acceptance");
+  checked("manual parent lead: optional email, partial questionnaire, separate acceptance");
   const claims = await Promise.all([sales.accept(lead.id, manager.id), sales.accept(lead.id, otherManager.id)]);
   assert.equal(claims.filter(Boolean).length, 1);
   const owner = claims[0] ? manager : otherManager;
@@ -101,7 +104,7 @@ async function main() {
   const booking = {
     expertUserId: expert.id,
     startTime: start.toISOString(),
-    endTime: new Date(start.getTime() + 30 * 60_000).toISOString(),
+    endTime: new Date(start.getTime() + 60 * 60_000).toISOString(),
     format: "ONLINE" as const,
     comment: "Internal expert context",
   };
@@ -117,9 +120,9 @@ async function main() {
   assert.equal((await calls.savePreview(owner.id, lead.id, preview.invitationId)).id, booked.id);
   await assert.rejects(calls.savePreview(owner.id, rival.id, rivalPreview.invitationId));
   const slots = await availability.slots(expert.id, { from: start.toISOString(), to: start.toISOString() });
-  assert.equal(slots.slots.length, 17);
+  assert.equal(slots.slots.length, 30);
   assert.equal(slots.slots[0].reason, "BUSY");
-  assert.equal(slots.slots.at(-1)?.endTime.getUTCHours(), 12);
+  assert.equal(slots.slots.at(-1)?.reservedUntil.toISOString(), new Date(start.getTime() + 510 * 60_000).toISOString());
   checked("preview allocates a stable link without booking; save revalidates conflicts; busy configured slots remain visible");
   await assert.rejects(experts.detail(otherExpert.id, lead.id));
   await Promise.all([experts.start(expert.id, lead.id), experts.start(expert.id, lead.id)]);
@@ -128,7 +131,7 @@ async function main() {
   await assert.rejects(guests.guestAccess(preview.invitationId));
   const nowStart = new Date(Date.now() - 60_000),
     nowEnd = new Date(Date.now() + 29 * 60_000);
-  await prisma.leadExpertCall.update({ where: { id: booked.id }, data: { startTime: nowStart, endTime: nowEnd } });
+  await prisma.leadExpertCall.update({ where: { id: booked.id }, data: { startTime: nowStart, endTime: nowEnd, reservedUntil: new Date(+nowEnd + 900_000) } });
   const access = (await guests.guestAccess(preview.invitationId)) as any;
   assert.equal(access.moderator, false);
   assert(!JSON.stringify(access).includes(draft.email));
@@ -165,7 +168,8 @@ async function main() {
   await contracts.recordSignature(expert.id, lead.id, { signedAt: confirmation.signedAt });
   const [conversion, repeat] = await Promise.all([contracts.confirm(expert.id, lead.id, confirmation), contracts.confirm(expert.id, lead.id, confirmation)]);
   assert.equal(conversion.contract.id, repeat.contract.id);
-  assert.equal(conversion.lead.status, "CONVERTED");
+  assert.equal(conversion.lead.status, "CONTRACT_PENDING");
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: conversion.contract.studentId } }), 0);
   assert.notEqual(conversion.contract.studentId, owner.id);
   assert.equal(await prisma.leadCallback.count({ where: { leadId: lead.id, status: "SCHEDULED" } }), 0);
   const invitation = await prisma.leadStudentInvitation.findUniqueOrThrow({ where: { userId: conversion.contract.studentId } });
@@ -179,6 +183,7 @@ async function main() {
   checked("contract preparation is idempotent; child account is separate; invitation is one-use and not an access token");
   await assert.rejects(contracts.confirm(otherExpert.id, lead.id, confirmation));
   await assert.rejects(contractRepo.updateMeta(conversion.contract.id, { price: 750000 }, expert.id));
+  await new SalesHandoffService(prisma, realtime).approve(director.id, lead.id);
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).status, "CONVERTED");
   assert.equal((await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: conversion.contract.studentId } })).consultantProfileId, profile.id);
   assert.equal(
@@ -186,7 +191,7 @@ async function main() {
     10,
   );
   await assert.rejects(sales.reject(lead.id, owner.id, "Late rejection"));
-  checked("signing atomically converts and assigns; conflicting assignment rolls back; repeated signature cannot duplicate benefits");
+  checked("director handoff atomically converts and assigns a signed and paid deal");
   const offlinePreview = await calls.preview(owner.id, rival.id, { ...booking, format: "OFFICE", officeCode: "shymkent" });
   assert.equal(offlinePreview.guestUrl, null);
   assert.equal(offlinePreview.office?.testAddress, false);
@@ -202,7 +207,7 @@ async function main() {
   await assert.rejects(contracts.confirm(expert.id, duplicateAccountLead.id, confirmation));
   await assert.rejects(contracts.confirm(expert.id, duplicateAccountLead.id, { ...confirmation, existingStudentId: conversion.contract.studentId }));
   await assert.rejects(calls.preview(owner.id, rival.id, { ...booking, format: "OFFICE", officeCode: "astana" }));
-  await assert.rejects(calls.preview(owner.id, rival.id, { ...booking, endTime: new Date(start.getTime() + 60 * 60_000).toISOString() }));
+  await assert.rejects(calls.preview(owner.id, rival.id, { ...booking, endTime: new Date(start.getTime() + 30 * 60_000).toISOString() }));
   checked("offline uses the same confirmation flow without JaaS; unsupported office and duration rejected; existing account/contract guarded");
   // Competing previews on different leads must not reserve the same expert slot.
   const third = (await manual.create(owner.id, { ...draft, name: "Third" })).lead;
@@ -213,7 +218,7 @@ async function main() {
   checked("simultaneous booking race admits one reservation");
   const fourth = (await manual.create(owner.id, { ...draft, name: "Fourth" })).lead;
   await sales.accept(fourth.id, owner.id);
-  const laterBooking = { ...booking, startTime: new Date(start.getTime() + 3600_000).toISOString(), endTime: new Date(start.getTime() + 5400_000).toISOString() };
+  const laterBooking = { ...booking, startTime: new Date(start.getTime() + 4500_000).toISOString(), endTime: new Date(start.getTime() + 8100_000).toISOString() };
   const duplicatePreview = await calls.preview(owner.id, fourth.id, laterBooking);
   const sameSave = await Promise.all([
     calls.savePreview(owner.id, fourth.id, duplicatePreview.invitationId),
@@ -224,8 +229,8 @@ async function main() {
   await sales.accept(fifth.id, owner.id);
   const cancellationPreview = await calls.preview(owner.id, fifth.id, {
     ...booking,
-    startTime: new Date(start.getTime() + 7200_000).toISOString(),
-    endTime: new Date(start.getTime() + 9000_000).toISOString(),
+    startTime: new Date(start.getTime() + 9000_000).toISOString(),
+    endTime: new Date(start.getTime() + 12600_000).toISOString(),
   });
   const cancelRace = await Promise.allSettled([
     calls.savePreview(owner.id, fifth.id, cancellationPreview.invitationId),
@@ -246,8 +251,8 @@ async function main() {
   assert.equal(reused.invitationRequired, false);
   const tooSoon = new Date(Date.now() + 3600_000);
   tooSoon.setUTCMinutes(0, 0, 0);
-  await assert.rejects(calls.preview(owner.id, third.id, { ...booking, startTime: tooSoon.toISOString(), endTime: new Date(tooSoon.getTime() + 1800_000).toISOString() }));
-  checked("matching existing student requires explicit confirmation and keeps account; four-hour booking notice enforced");
+  await assert.rejects(calls.create(owner.id, third.id, { ...booking, startTime: tooSoon.toISOString(), endTime: new Date(tooSoon.getTime() + 1800_000).toISOString() }));
+  checked("matching existing student requires explicit confirmation and keeps account; legacy booking keeps its four-hour notice");
   console.log(`${checks} integration scenarios passed`);
 }
 main()

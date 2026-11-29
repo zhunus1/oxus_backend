@@ -2,12 +2,11 @@ import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
 import { CalculatorAnswersDto, CreateManualLeadV2Dto, ExpertQuestionnaireDto, SaveCalculatorAnswersDto } from "./sales-v2.dto";
 
-describe("Sales v2 required contacts and optional questionnaire", () => {
+describe("Sales v2 quick create and optional questionnaire", () => {
   const input = { name: "  Parent Name  ", phone: " +77770000001 ", email: " PARENT@example.test ", role: "parent", locale: "ru" };
 
-  it.each(["name", "phone", "email", "role", "locale"])("requires %s even when answers are omitted", async field => {
-    const dto = plainToInstance(CreateManualLeadV2Dto, { ...input, [field]: undefined });
-    expect((await validate(dto)).map(error => error.property)).toContain(field);
+  it.each([{ phone: input.phone }, { email: input.email }])("accepts a single contact without questionnaire fields", async contact => {
+    expect(await validate(plainToInstance(CreateManualLeadV2Dto, contact))).toEqual([]);
   });
 
   it.each(["name", "phone", "email"])("rejects blank %s", async field => {

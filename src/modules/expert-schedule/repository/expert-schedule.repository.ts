@@ -1,7 +1,8 @@
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "src/database/prisma.service";
-import { ConsultationStatus, LeadExpertCallStatus } from "generated/prisma/enums";
+import { ConsultationStatus } from "generated/prisma/enums";
 import { ExpertSchedule } from "generated/prisma/client";
+import { overlappingLeadCalls } from "src/modules/lead/domain/lead-call-reservation";
 import { ExpertScheduleItemDto } from "../api/dto/expert-schedule-item.dto";
 
 @Injectable()
@@ -72,12 +73,10 @@ export class ExpertScheduleRepository {
     return this.prisma.leadExpertCall.findMany({
       where: {
         expertUserId,
-        status: { in: [LeadExpertCallStatus.REQUESTED, LeadExpertCallStatus.CONFIRMED] },
-        startTime: { lt: rangeEnd },
-        endTime: { gt: rangeStart },
+        ...overlappingLeadCalls(rangeStart, rangeEnd),
       },
       orderBy: { startTime: "asc" },
-      select: { id: true, startTime: true, endTime: true, status: true },
+      select: { id: true, startTime: true, endTime: true, reservedUntil: true, status: true },
     });
   }
 
