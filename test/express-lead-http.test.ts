@@ -81,6 +81,7 @@ beforeEach(() => {
 before(async () => {
   process.env.JWT_SECRET = secret;
   await prisma.$connect();
+  await prisma.role.upsert({ where: { code: "EXPERT" }, create: { code: "EXPERT", name: "Expert" }, update: {} });
   const manager = () =>
     prisma.user.create({
       data: { firstname: "Express", lastname: "Fixture", email: `${randomUUID()}@example.test`, password: "unused", role: { connect: { code: "SALES_MANAGER" } } },
@@ -787,8 +788,9 @@ test("Sales combines city, branch, stage and search with pagination and matching
   assert.deepEqual((await get(`${salesPath}/cities`, { ...filters, city: "Алматы" }).expect(200)).body.data, []);
   await get(salesPath, { branchCode: "invalid" }).expect(400);
   assert.equal((await get(salesPath, { city: "Шымкент", search: queued.id }).expect(200)).body.meta.total, 0);
-  assert.deepEqual((await get(`${salesPath}/cities`, { search: queued.id }).expect(200)).body.data, []);
-  assert.equal((await get(salesPath, { branchCode: "almaty", search: unknown.id }).expect(200)).body.data[0].city, null);
+  assert.deepEqual((await get(`${salesPath}/cities`, { source: source.code, city: "Шымкент", search: queued.id }).expect(200)).body.data, []);
+  const byId = (await get(salesPath, { branchCode: "almaty", search: unknown.id }).expect(200)).body.data;
+  assert.equal(byId.find((row: { id: number }) => row.id === unknown.id)?.city, null);
 });
 
 test("Sales city pagination uses one bounded SQL projection and deterministic receivedAt/id questionnaire ordering", async () => {

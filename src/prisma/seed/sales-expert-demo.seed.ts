@@ -29,8 +29,9 @@ import {
 const DAY = 86_400_000;
 const MINUTE = 60_000;
 type Slot = { startTime: Date; endTime: Date };
+type ConsultationSlot = Slot & { reservedUntil: Date };
 type Schedule = { dayOfWeek: number; startMinute: number; endMinute: number };
-type DemoEntry = DemoScenario & { leadId?: number; status?: string; slot?: Slot; history?: Slot; callbackAt?: Date };
+type DemoEntry = DemoScenario & { leadId?: number; status?: string; slot?: ConsultationSlot; history?: ConsultationSlot; callbackAt?: Date };
 type DemoContext = {
   batch: string;
   managerId: number;
@@ -70,7 +71,17 @@ async function prepare(tx: Prisma.TransactionClient, options: DemoOptions, now: 
   if (!expert || expert.role.code !== "EXPERT" || expert.role.deletedAt || !expert.consultantProfile?.isActive) throw new Error(`Active EXPERT profile required: ${expertEmail}`);
   if (expert.timezone !== DEMO_TIMEZONE) throw new Error(`Expert timezone must be ${DEMO_TIMEZONE}; existing timezone was not changed`);
   for (const [user, required] of [
-    [manager, Object.values(LEAD_PERMISSION).filter(code => code !== LEAD_PERMISSION.RESPOND_EXPERT_CALL)],
+    [
+      manager,
+      [
+        LEAD_PERMISSION.READ_UNASSIGNED,
+        LEAD_PERMISSION.CREATE,
+        LEAD_PERMISSION.ACCEPT,
+        LEAD_PERMISSION.MANAGE_OWN,
+        LEAD_PERMISSION.READ_EXPERT_SLOTS,
+        LEAD_PERMISSION.READ_NOTIFICATIONS,
+      ],
+    ],
     [expert, [LEAD_PERMISSION.RESPOND_EXPERT_CALL]],
   ] as const) {
     const granted = new Set(user.role.permissions.filter(permission => !permission.deletedAt).map(permission => permission.code));
@@ -108,18 +119,18 @@ async function prepare(tx: Prisma.TransactionClient, options: DemoOptions, now: 
   const earliestHistory = new Date(Math.min(demoTime(startDate, 0).getTime(), now.getTime()) - 30 * DAY);
   const rangeEnd = new Date(demoTime(scenarios.at(-1)!.day, 0).getTime() + DAY);
   const calls = await tx.leadExpertCall.findMany({
-    where: { expertUserId: expert.id, startTime: { lt: rangeEnd }, endTime: { gt: earliestHistory } },
-    select: { startTime: true, endTime: true },
+    where: { expertUserId: expert.id, startTime: { lt: rangeEnd }, OR: [{ endTime: { gt: earliestHistory } }, { reservedUntil: { gt: earliestHistory } }] },
+    select: { startTime: true, endTime: true, reservedUntil: true },
   });
   const consultations = await tx.consultation.findMany({
     where: { consultantProfileId: expert.consultantProfile.id, status: { not: "CANCELLED" }, startTime: { lt: rangeEnd }, endTime: { gt: earliestHistory } },
     select: { startTime: true, endTime: true },
   });
-  const occupied: Slot[] = [...calls, ...consultations];
-  const reserve = (slots: Slot[], label: string) => {
-    const slot = slots.find(candidate => !occupied.some(busy => rangesOverlap(candidate.startTime, candidate.endTime, busy.startTime, busy.endTime)));
+  const occupied: Slot[] = [...calls.map(call => ({ startTime: call.startTime, endTime: call.reservedUntil ?? call.endTime })), ...consultations];
+  const reserve = (slots: ConsultationSlot[], label: string) => {
+    const slot = slots.find(candidate => !occupied.some(busy => rangesOverlap(candidate.startTime, candidate.reservedUntil, busy.startTime, busy.endTime)));
     if (!slot) throw new Error(`Not enough free slots for ${label}; existing bookings and schedules were not overwritten`);
-    occupied.push(slot);
+    occupied.push({ startTime: slot.startTime, endTime: slot.reservedUntil });
     return slot;
   };
 
@@ -135,7 +146,7 @@ async function prepare(tx: Prisma.TransactionClient, options: DemoOptions, now: 
     entry.slot = reserve([...upcoming, ...past], `${entry.code} on ${entry.day}`);
   }
 
-  const historySlots: Slot[] = [];
+  const historySlots: ConsultationSlot[] = [];
   const historyEnd = new Date(Math.min(demoTime(startDate, 0).getTime(), now.getTime()));
   for (let offset = 1; offset <= 30; offset++) {
     const day = getLocalDateParts(new Date(historyEnd.getTime() - offset * DAY), DEMO_TIMEZONE);
@@ -277,7 +288,7 @@ async function insertScenario(tx: Prisma.TransactionClient, ctx: DemoContext, en
   await activity("LEAD_CREATED", sourceCode === LEAD_SOURCE.OFFICE_MANUAL ? managerId : null, createdAt, { sourceCode });
   if (assigned) await activity("LEAD_ACCEPTED", managerId, lead.acceptedAt!);
 
-  const createCall = async (slot: Slot, format: "ONLINE" | "OFFICE", status: "REQUESTED" | "CONFIRMED" | "COMPLETED" | "DECLINED", outcome?: string) => {
+  const createCall = async (slot: ConsultationSlot, format: "ONLINE" | "OFFICE", status: "REQUESTED" | "CONFIRMED" | "COMPLETED" | "DECLINED", outcome?: string) => {
     const booking = {
       expertUserId: expertId,
       startTime: slot.startTime.toISOString(),
@@ -301,7 +312,16 @@ async function insertScenario(tx: Prisma.TransactionClient, ctx: DemoContext, en
     const respondedAt = new Date(bookedAt.getTime() + 5 * MINUTE);
     const meeting =
       format === "ONLINE" && confirmed
-        ? await tx.meeting.create({ data: { roomName, expertId: profileId, ...slot, status: status === "COMPLETED" ? "COMPLETED" : "SCHEDULED", createdAt: respondedAt } })
+        ? await tx.meeting.create({
+            data: {
+              roomName,
+              expertId: profileId,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+              status: status === "COMPLETED" ? "COMPLETED" : "SCHEDULED",
+              createdAt: respondedAt,
+            },
+          })
         : null;
     const finishedAt = status === "COMPLETED" ? slot.endTime : null;
     const call = await tx.leadExpertCall.create({
