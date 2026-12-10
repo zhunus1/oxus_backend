@@ -1,3 +1,4 @@
+import { ForbiddenException } from "@nestjs/common";
 import { Injectable, InternalServerErrorException, Logger, NotFoundException, BadRequestException } from "@nestjs/common";
 import { UsersRepository } from "../repository/users.repository";
 import messages from "src/configs/messages";
@@ -71,8 +72,9 @@ export class UsersService {
 
   async updateById(id: number, data: UpdateUserDto) {
     try {
-      return this.usersRepo.update(id, data);
+      return await this.usersRepo.update(id, data);
     } catch (error: any) {
+      if (error instanceof ForbiddenException) throw error;
       this.logger.error(`Error while updating user: ${error}`);
       throw new InternalServerErrorException(messages.DATABASE_UPDATE_ERROR_ENTITY(this.entityName));
     }
@@ -82,8 +84,9 @@ export class UsersService {
     try {
       const hashedPassword = await bcrypt.hash(data.password, 10);
       data.password = hashedPassword;
-      return this.usersRepo.create(data);
+      return await this.usersRepo.create(data);
     } catch (error: any) {
+      if (error instanceof ForbiddenException) throw error;
       this.logger.error(`Error while creting user: ${error}`);
       throw new InternalServerErrorException(messages.DATABASE_CREATE_ERROR(this.entityName));
     }

@@ -1,9 +1,12 @@
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { PrismaService } from "src/database/prisma.service";
 import { GetAvailableSlotsDto } from "src/modules/expert-schedule/api/dto/get-available-slots.dto";
-import { getLocalDateParts, incrementCalendarDay, localDateKey, rangesOverlap, zonedLocalToUtc } from "src/common/helpers/timezone";
+import { getLocalDateParts, rangesOverlap } from "src/common/helpers/timezone";
 import { isShortNotice, splitLeadSlots } from "../domain/lead-booking";
 import { overlappingLeadCalls } from "../domain/lead-call-reservation";
+import { expertDayWindows } from "src/common/calendar/expert-availability";
+import { loadExpertCalendar } from "src/common/calendar/staff-calendar.repository";
+import { availabilityDay, CALENDAR_DAY_MS, calendarTime, parseAvailabilityDate } from "src/common/calendar/work-calendar";
 
 /** Builds first-consultation availability from expert schedules and existing bookings. */
 @Injectable()
@@ -12,8 +15,8 @@ export class LeadAvailabilityService {
 
   /** Returns one-hour client slots with a protected 15-minute buffer in the expert's working windows. */
   async slots(expertUserId: number, dto: GetAvailableSlotsDto) {
-    const from = new Date(dto.from);
-    const to = new Date(dto.to);
+    const from = parseAvailabilityDate(dto.from);
+    const to = parseAvailabilityDate(dto.to);
     if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from > to || to.getTime() - from.getTime() > 62 * 86400_000) {
       throw new BadRequestException("Availability range must be valid and no longer than 62 days");
     }
@@ -23,12 +26,11 @@ export class LeadAvailabilityService {
     });
     if (!expert?.consultantProfile) throw new NotFoundException("Expert not found");
     const timezone = expert.timezone || "Asia/Almaty";
-    let day = getLocalDateParts(from, timezone);
-    const last = getLocalDateParts(to, timezone);
-    const after = incrementCalendarDay(last.year, last.month, last.day);
-    const rangeStart = zonedLocalToUtc(day.year, day.month, day.day, 0, timezone);
-    const rangeEnd = zonedLocalToUtc(after.year, after.month, after.day, 0, timezone);
-    const [calls, consultations] = await Promise.all([
+    const first = availabilityDay(dto.from, from, timezone);
+    const last = availabilityDay(dto.to, to, timezone);
+    const rangeStart = calendarTime(first, 0, timezone);
+    const rangeEnd = calendarTime(last, 1440, timezone);
+    const [calls, consultations, calendar] = await Promise.all([
       this.prisma.leadExpertCall.findMany({
         where: { expertUserId, ...overlappingLeadCalls(rangeStart, rangeEnd) },
         select: { startTime: true, endTime: true, reservedUntil: true },
@@ -37,20 +39,24 @@ export class LeadAvailabilityService {
         where: { consultantProfileId: expert.consultantProfile.id, status: { not: "CANCELLED" }, startTime: { lt: rangeEnd }, endTime: { gt: rangeStart } },
         select: { startTime: true, endTime: true },
       }),
+      loadExpertCalendar(this.prisma, expertUserId, rangeStart, rangeEnd),
     ]);
     const bookings = [...calls.map(call => ({ startTime: call.startTime, endTime: call.reservedUntil ?? call.endTime })), ...consultations];
     const now = new Date();
     const slots: { startTime: Date; endTime: Date; reservedUntil: Date; available: boolean; reason: "BUSY" | "PAST" | null; requiresExpertConfirmation: boolean }[] = [];
-    while (localDateKey(day) <= localDateKey(last)) {
-      for (const schedule of expert.expertSchedules.filter(s => s.dayOfWeek === day.dayOfWeek)) {
-        for (const slot of splitLeadSlots(day, schedule.startMinute, schedule.endMinute, timezone)) {
+    for (let date = first; date <= last; date = new Date(+date + CALENDAR_DAY_MS)) {
+      const day = { year: date.getUTCFullYear(), month: date.getUTCMonth() + 1, day: date.getUTCDate() };
+      const dayEnd = calendarTime(date, 1440, timezone);
+      for (const window of expertDayWindows(date, timezone, expert.expertSchedules, calendar)) {
+        const start = getLocalDateParts(window.startTime, timezone).minuteOfDay;
+        const end = +window.endTime === +dayEnd ? 1440 : getLocalDateParts(window.endTime, timezone).minuteOfDay;
+        for (const slot of splitLeadSlots(day, start, end, timezone)) {
+          if (slot.startTime < window.startTime || slot.reservedUntil > window.endTime) continue;
           const busy = bookings.some(b => rangesOverlap(slot.startTime, slot.reservedUntil, b.startTime, b.endTime));
           const reason = busy ? "BUSY" : slot.startTime <= now ? "PAST" : null;
           slots.push({ ...slot, available: reason === null, reason, requiresExpertConfirmation: reason === null && isShortNotice(slot.startTime, now) });
         }
       }
-      const next = incrementCalendarDay(day.year, day.month, day.day);
-      day = getLocalDateParts(zonedLocalToUtc(next.year, next.month, next.day, 12 * 60, timezone), timezone);
     }
     slots.sort((a, b) => a.startTime.getTime() - b.startTime.getTime());
     return { expertUserId, timezone, slots };

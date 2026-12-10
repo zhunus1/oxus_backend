@@ -1,6 +1,9 @@
 import { ConflictException } from "@nestjs/common";
 import type { Lead, Prisma, SalesStage } from "generated/prisma/client";
 import { LEAD_ACTIVITY } from "./lead.constants";
+import { noAnswerCycle } from "./no-answer-cycle";
+import { assertDealNotPaused } from "./deal-pause";
+import { assertContactAllowed } from "./sales-contact-restriction";
 
 const stageOrder: Record<SalesStage, number> = {
   UNPROCESSED: 0,
@@ -15,15 +18,19 @@ const stageOrder: Record<SalesStage, number> = {
   CLOSED_LOST: 8,
 };
 
-const activeCalls = { status: { in: ["REQUESTED", "CONFIRMED"] } } satisfies Prisma.LeadExpertCallWhereInput;
-const scheduledCalls = { OR: [{ status: "CONFIRMED" }, { status: "REQUESTED", shortNotice: false }] } satisfies Prisma.LeadExpertCallWhereInput;
+export const activeCalls = { status: { in: ["REQUESTED", "CONFIRMED"] } } satisfies Prisma.LeadExpertCallWhereInput;
+export const scheduledCalls = { OR: [{ status: "CONFIRMED" }, { status: "REQUESTED", shortNotice: false }] } satisfies Prisma.LeadExpertCallWhereInput;
 
 export function hasWorkingQualification(lead: Partial<Pick<Lead, "familyInterestConfirmed" | "inquiryRequest" | "qualification">>) {
   return lead.familyInterestConfirmed === true && !!lead.inquiryRequest?.trim() && (lead.qualification === "QUALIFIED" || lead.qualification === "NEEDS_CLARIFICATION");
 }
 
+export function preConsultationStage(lead: Lead): SalesStage {
+  return hasWorkingQualification(lead) ? "IN_PROGRESS" : lead.inquiryType === "SCHOOL_BASE" ? "SCHOOL_BASE" : "ASSIGNED";
+}
+
 export function completedCalls(now: Date): Prisma.LeadExpertCallWhereInput {
-  // Legacy contract preparation marks bookings complete without recording a meeting outcome.
+  // Older bookings may have been closed by contract preparation with outcome CONTRACT.
   return { status: "COMPLETED", outcome: "FOLLOW_UP", startTime: { lte: now }, completedAt: { lte: now } };
 }
 
@@ -35,7 +42,7 @@ export async function consultationOutcomeStage(
   tx: Prisma.TransactionClient,
   lead: Lead,
   actorId: number,
-  outcome: "FOLLOW_UP" | "NO_SHOW" | "RESCHEDULED" | "DECLINED" | "CALLBACK_SCHEDULED",
+  outcome: "FOLLOW_UP" | "NO_SHOW" | "RESCHEDULED" | "DECLINED" | "CANCELLED",
   callId: number,
 ) {
   let target: SalesStage | undefined;
@@ -43,17 +50,21 @@ export async function consultationOutcomeStage(
     if (lead.salesStage === null || stageOrder[lead.salesStage] < stageOrder.CONSULTATION_COMPLETED) target = "CONSULTATION_COMPLETED";
   } else if (lead.salesStage === "CONSULTATION_SCHEDULED") {
     const booking = await tx.leadActivity.findFirst({
-      where: { leadId: lead.id, type: LEAD_ACTIVITY.SALES_STAGE_CHANGED, metadata: { path: ["to"], equals: "CONSULTATION_SCHEDULED" } },
+      where: {
+        leadId: lead.id,
+        type: LEAD_ACTIVITY.SALES_STAGE_CHANGED,
+        AND: [{ metadata: { path: ["to"], equals: "CONSULTATION_SCHEDULED" } }, { metadata: { path: ["evidence", "callId"], equals: callId } }],
+      },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       select: { metadata: true },
     });
     const previous = (booking?.metadata as Prisma.JsonObject | undefined)?.from;
-    if (previous === "SCHOOL_BASE" || previous === "NO_ANSWER" || previous === "IN_PROGRESS" || previous === "CONSULTATION_COMPLETED" || previous === "POTENTIAL_CLIENT") {
-      target = previous;
-    } else if (await tx.leadExpertCall.findFirst({ where: { leadId: lead.id, ...completedCalls(new Date()) }, select: { id: true } })) {
+    if (await tx.leadExpertCall.findFirst({ where: { leadId: lead.id, ...completedCalls(new Date()) }, select: { id: true } })) {
       target = "CONSULTATION_COMPLETED";
+    } else if (previous === "SCHOOL_BASE" || previous === "NO_ANSWER" || previous === "IN_PROGRESS" || previous === "POTENTIAL_CLIENT") {
+      target = previous;
     } else {
-      target = hasWorkingQualification(lead) ? "IN_PROGRESS" : lead.inquiryType === "SCHOOL_BASE" ? "SCHOOL_BASE" : "ASSIGNED";
+      target = preConsultationStage(lead);
     }
   }
   if (target === undefined) return {};
@@ -83,6 +94,9 @@ export async function salesStageEvidence(tx: Prisma.TransactionClient, lead: Lea
   if (target === "POTENTIAL_CLIENT") throw new ConflictException("The agreed paid offer must be recorded before moving to this stage");
   if (target === "PREPAYMENT_RECEIVED") throw new ConflictException("The payment confirmation workflow controls this stage");
   if (lead.salesStage === "PREPAYMENT_RECEIVED" || lead.status === "CONVERTED") throw new ConflictException("A paid or converted deal cannot be moved manually");
+  if (await tx.leadContractDraft.findFirst({ where: { leadId: lead.id, signedAt: { not: null } }, select: { leadId: true } })) {
+    throw new ConflictException("A signed contract prevents a manual stage change");
+  }
   const contractStarted = !!lead.contractId || lead.status === "CONTRACT_PENDING";
   const movingBack = lead.salesStage !== null && stageOrder[target] < stageOrder[lead.salesStage];
   if ((movingBack || target === "CLOSED_LOST" || lead.status === "REJECTED") && !reason?.trim())
@@ -129,8 +143,22 @@ export async function salesStageEvidence(tx: Prisma.TransactionClient, lead: Lea
       throw new ConflictException("School base requires an identified school inquiry, a contact and family interest still to be confirmed");
     }
   }
-  if (target === "IN_PROGRESS" && !hasWorkingQualification(lead)) throw new ConflictException("Confirm family interest and record the request and qualification first");
+  if (target === "IN_PROGRESS") {
+    if (!hasWorkingQualification(lead)) throw new ConflictException("Confirm family interest and record the request and qualification first");
+    const contact = await tx.leadContactAttempt.findFirst({
+      where: { leadId: lead.id, outcome: { in: ["CONTACTED", "CALL_BACK_REQUESTED"] }, occurredAt: { lte: now } },
+      select: { id: true },
+    });
+    const call = !contact && (await tx.salesPhoneCall.findFirst({ where: { leadId: lead.id, result: "SUCCESS", startedAt: { lte: now } }, select: { id: true } }));
+    if (!contact && !call) throw new ConflictException({ code: "CONTACT_NOT_RECORDED", message: "Record an actual dialogue with the family before moving into work" });
+  }
   if (target === "NO_ANSWER") {
+    assertDealNotPaused(lead);
+    await assertContactAllowed(tx, lead);
+    if (await tx.leadContactAttempt.findFirst({ where: { leadId: lead.id }, select: { id: true } })) {
+      if (!(await noAnswerCycle(tx, lead.id)).callCount) throw new ConflictException("Record an unanswered call in the current cycle");
+      return nextStep(tx, lead, managerId, now);
+    }
     const attempt =
       lead.phoneNumber &&
       (await tx.leadCallback.findFirst({

@@ -51,11 +51,13 @@ describe("SalesLeadService", () => {
     const future = new Date(Date.now() + 60 * 60 * 1000);
     future.setUTCMinutes(7, 0, 0);
 
-    await expect(service.createCallback(17, 8, { scheduledFor: future.toISOString() })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.createCallback(17, 8, { requestId: "a75d0c6c-c06d-4b27-a677-84b536b3b585", scheduledFor: future.toISOString() })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
     expect(createCallback).not.toHaveBeenCalled();
   });
 
-  it("notifies an expert when a scheduled call is replaced by a callback", async () => {
+  it("schedules only the callback reminder when a callback is created", async () => {
     findOwnedById.mockResolvedValue({ id: 8 });
     const future = new Date(Date.now() + 60 * 60 * 1000);
     future.setUTCMinutes(15, 0, 0);
@@ -63,12 +65,11 @@ describe("SalesLeadService", () => {
       lead: { id: 8 },
       callback: { id: 4 },
       notification: { id: 9, scheduledFor: future },
-      cancelledExpertCalls: [{ id: 6, expertUserId: 23 }],
     });
 
-    const result = await service.createCallback(17, 8, { scheduledFor: future.toISOString() });
+    const result = await service.createCallback(17, 8, { requestId: "a75d0c6c-c06d-4b27-a677-84b536b3b585", scheduledFor: future.toISOString() });
 
-    expect(emitExpertCallRemoved).toHaveBeenCalledWith(23, 6);
+    expect(emitExpertCallRemoved).not.toHaveBeenCalled();
     expect(schedule).toHaveBeenCalled();
     expect(result).toEqual({ lead: { id: 8 }, callback: { id: 4 } });
     expect(result).not.toHaveProperty("notification");

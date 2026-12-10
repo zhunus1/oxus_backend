@@ -21,6 +21,7 @@ import type { LeadRealtimeGateway } from "../src/modules/lead/realtime/lead-real
 import { LeadIngestionRepository } from "../src/modules/lead/repository/lead-ingestion.repository";
 import { SalesLeadRepository } from "../src/modules/lead/repository/sales-lead.repository";
 import { CalculatorQuestionnaireService } from "../src/modules/lead/service/calculator-questionnaire.service";
+import { SalesPaymentService } from "../src/modules/lead/service/sales-payment.service";
 import { LeadContractService } from "../src/modules/lead/service/lead-contract.service";
 import { LeadStudentInvitationService, LeadStudentInvitationProcessor } from "../src/modules/lead/service/lead-student-invitation.service";
 import { ContractRepository } from "../src/modules/contract/repository/contract.repository";
@@ -33,6 +34,7 @@ import { AccountService } from "../src/modules/account/account.service";
 import { UsersRepository } from "../src/modules/admin/users/repository/users.repository";
 import { UserEntity } from "../src/modules/admin/users/api/dto/user.entity";
 import { instanceToPlain } from "class-transformer";
+import { approveContractFileFixture, assignedContractFixture, finishSalesContract, heldConsultation } from "./sales-fixtures";
 
 // Deliberately refuse production URLs, including the application's usual REDIS_URL.
 const databaseUrl = new URL(process.env.DATABASE_URL ?? "");
@@ -48,7 +50,7 @@ const realtime = {
   emitLeadUpdated() {},
   emitExpertLeadUpdated() {},
 } as unknown as LeadRealtimeGateway;
-const manual = new ManualLeadV2Service(prisma, new LeadIngestionRepository(prisma), new CalculatorQuestionnaireService(), realtime);
+const manual = new ManualLeadV2Service(prisma, new LeadIngestionRepository(prisma), new CalculatorQuestionnaireService(), realtime, new SalesLeadRepository(prisma));
 const sales = new SalesLeadRepository(prisma);
 const dashboard = Object.assign(new ExpertDashboardRepository(), { prisma });
 const contracts = new LeadContractService(prisma, realtime, { enqueue: async () => {} } as unknown as LeadStudentInvitationService);
@@ -82,14 +84,27 @@ async function createUser(code: string) {
 
 async function readyLead(questionnaire: Prisma.InputJsonObject = {}) {
   return prisma.lead.create({
-    data: { displayName: `Regression ${runId}`, status: "RECALL", assignedSalesManagerId: managerId, assignedExpertUserId: expertId, expertQuestionnaire: questionnaire },
+    data: {
+      displayName: `Regression ${runId}`,
+      status: "RECALL",
+      assignedSalesManagerId: managerId,
+      assignedExpertUserId: expertId,
+      expertQuestionnaire: questionnaire,
+      expertCalls: { create: heldConsultation(expertId, managerId) },
+    },
   });
 }
 
+const payments = new SalesPaymentService(prisma, realtime);
 const confirmation = { signedAt: "2026-01-30T10:00:00Z", paidAt: "2026-01-31T10:00:00Z", amount: 1500000 };
 async function finalizeStudent(leadId: number, dto: ReturnType<typeof identity> & { middlename?: string | null; existingStudentId?: number }) {
-  await contracts.prepare(expertId, leadId, dto);
-  return contracts.confirm(expertId, leadId, { ...confirmation, existingStudentId: dto.existingStudentId });
+  const preparerId = await assignedContractFixture(prisma, leadId, dto);
+  const draft = await prisma.leadContractDraft.findUnique({ where: { leadId }, select: { signedAt: true } });
+  if (!draft?.signedAt) {
+    await contracts.prepareAssigned(preparerId, leadId, dto);
+    await approveContractFileFixture(prisma, leadId);
+  }
+  return finishSalesContract(prisma, contracts, payments, leadId, { ...confirmation, existingStudentId: dto.existingStudentId });
 }
 async function legacyPendingStudent() {
   const lead = await readyLead();
@@ -271,7 +286,8 @@ test("control: an ordinary unassigned student remains available and can be claim
 test("P1: the CRM student remains reserved after the expert signs", async () => {
   const { result, portrait } = await legacyPendingStudent();
   const repository = Object.assign(new ContractRepository(), { prisma });
-  await repository.expertSign(result.contract.id, expertId);
+  await assert.rejects(repository.expertSign(result.contract.id, expertId), /Legacy signing/);
+  await prisma.contract.update({ where: { id: result.contract.id }, data: { status: "PENDING_STUDENT", expertSignedAt: new Date(), signedByUserId: expertId } });
   assert.equal(await dashboard.assignPortraitToExpert(portrait.id, otherProfileId), 0);
   const student = await prisma.user.findUniqueOrThrow({ where: { id: result.contract.studentId } });
   assert.equal(await dashboard.countExpertStudentPortraits(dashboard.portraitWhereAvailable({ search: student.email })), 0);
@@ -318,8 +334,7 @@ test("middlename: contract preparation persists three name fields and retries pr
   assert.equal(profile.middlename, user.middlename);
   assert(!("password" in profile));
 
-  const retry = await contracts.prepare(expertId, lead.id, { ...dto, middlename: "Другое" });
-  assert.equal(retry.contract!.id, result.contract.id);
+  await assert.rejects(contracts.prepareAssigned(await assignedContractFixture(prisma, lead.id, dto), lead.id, { ...dto, middlename: "Другое" }));
   assert.equal((await prisma.user.findUniqueOrThrow({ where: { id: user.id } })).middlename, user.middlename);
 });
 
@@ -465,7 +480,13 @@ test("P2: questionnaire and lead language both roll back if activity persistence
       },
     },
   });
-  const service = new ManualLeadV2Service(failingPrisma as unknown as PrismaService, new LeadIngestionRepository(prisma), new CalculatorQuestionnaireService(), realtime);
+  const service = new ManualLeadV2Service(
+    failingPrisma as unknown as PrismaService,
+    new LeadIngestionRepository(prisma),
+    new CalculatorQuestionnaireService(),
+    realtime,
+    new SalesLeadRepository(prisma),
+  );
   await assert.rejects(service.saveAnswers(managerId, lead.id, { role: "parent", locale: "kk", answers: [] }), /Simulated activity failure/);
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).preferredLanguage, "ru");
   assert.equal(await prisma.leadSubmission.count({ where: { leadId: lead.id } }), 1);
@@ -626,6 +647,7 @@ test("Sales review: editing callback comments does not recreate pending or deliv
   const result = await sales.createCallback(lead.id, managerId, scheduledFor);
   await sales.updateCallback(result.callback.id, lead.id, managerId, { comment: "Clarify documents", scheduledFor });
   assert.equal(await prisma.notificationLog.count({ where: { leadId: lead.id, type: "LEAD_CALLBACK_REMINDER" } }), 1);
+  assert(result.notification);
   await prisma.notificationLog.update({ where: { id: result.notification.id }, data: { status: "SENT", sentAt: new Date() } });
   await sales.updateCallback(result.callback.id, lead.id, managerId, { comment: "Customer replied" });
   assert.equal(await prisma.notificationLog.count({ where: { leadId: lead.id, type: "LEAD_CALLBACK_REMINDER" } }), 1);

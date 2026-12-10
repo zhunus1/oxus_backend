@@ -57,6 +57,7 @@ before(async () => {
   const module = await Test.createTestingModule({
     controllers: [SalesV2Controller],
     providers: [
+      SalesLeadRepository,
       ManualLeadV2Service,
       CalculatorQuestionnaireService,
       LeadIngestionRepository,
@@ -98,7 +99,7 @@ test("quick create accepts one contact and returns an anonymized queue preview",
     const lead = await prisma.lead.findUniqueOrThrow({ where: { id: leadId }, include: { originSource: true, submissions: true, tasks: true } });
     assert.deepEqual(result.body, {
       created: true,
-      lead: { id: leadId, title: `Заявка №${leadId}`, status: "NEW", salesStage: "UNPROCESSED", createdAt: lead.createdAt.toISOString() },
+      lead: { id: leadId, title: `Заявка №${leadId}`, dealName: `Заявка №${leadId}`, status: "NEW", salesStage: "UNPROCESSED", createdAt: lead.createdAt.toISOString() },
     });
     assert.equal(lead.assignedSalesManagerId, null);
     assert.equal(lead.displayName, null);
@@ -162,6 +163,8 @@ test("quick create assigns the chosen working stage and requires evidence for ot
   const inProgress = await create(workingDeal).expect(201);
   assert.equal(inProgress.body.lead.salesStage, "IN_PROGRESS");
   assert.equal(inProgress.body.lead.assignedSalesManagerId, managerId);
+  assert.equal(await prisma.leadContactAttempt.count({ where: { leadId: inProgress.body.lead.id } }), 0);
+  assert.equal(await prisma.salesPhoneCall.count({ where: { leadId: inProgress.body.lead.id } }), 0);
   const task = await prisma.leadTask.findFirstOrThrow({ where: { leadId: inProgress.body.lead.id } });
   assert.equal(task.title, nextAction.title);
   assert.equal(task.dueAt.toISOString(), nextAction.dueAt);

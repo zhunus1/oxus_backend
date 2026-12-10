@@ -14,11 +14,13 @@ import { Logger, ValidationPipe, type INestApplication } from "@nestjs/common";
 import request from "supertest";
 import { useContainer } from "class-validator";
 import type { PrismaService as PrismaServiceType } from "../src/database/prisma.service";
+import { approveContractFileFixture, assignedContractFixture, finishSalesContract, heldConsultation } from "./sales-fixtures";
 
 const built = createRequire(resolve("package.json"));
 const klass = (path: string, name: string) => built(`./dist/src/${path}.js`)[name];
 const PrismaService = klass("database/prisma.service", "PrismaService");
 const LeadContractService = klass("modules/lead/service/lead-contract.service", "LeadContractService");
+const SalesPaymentService = klass("modules/lead/service/sales-payment.service", "SalesPaymentService");
 const ExpertLeadService = klass("modules/lead/service/expert-lead.service", "ExpertLeadService");
 const ExpertLeadController = klass("modules/lead/api/expert-lead.controller", "ExpertLeadController");
 const LeadGuestMeetingService = klass("modules/lead/service/lead-guest-meeting.service", "LeadGuestMeetingService");
@@ -50,7 +52,8 @@ const originalSecret = process.env.JWT_SECRET;
 const realtime = { emitLeadUpdated() {}, emitExpertLeadUpdated() {} };
 const invitations = { async enqueue() {} };
 const contracts = new LeadContractService(prisma, realtime, invitations);
-const manual = new ManualContractService(prisma, realtime);
+const manual = new ManualContractService(prisma);
+const payments = new SalesPaymentService(prisma, realtime);
 const leads = new ExpertLeadService(prisma, realtime);
 const scans = new ContractScanService(
   prisma,
@@ -86,9 +89,18 @@ async function user(code: string) {
   if (code === "EXPERT") await prisma.consultantProfile.create({ data: { userId: user.id, isActive: true } });
   return user;
 }
+let salesManager: number;
 async function fixture(overrides = {}, parent = false) {
   const lead = await prisma.lead.create({
-    data: { assignedExpertUserId: expert, status: "RECALL", role: parent ? "parent" : "student", displayName: "Original parent name", email: `${runId}-parent@example.test` },
+    data: {
+      assignedExpertUserId: expert,
+      assignedSalesManagerId: salesManager,
+      status: "RECALL",
+      role: parent ? "parent" : "student",
+      displayName: "Original parent name",
+      email: `${runId}-parent@example.test`,
+      expertCalls: { create: heldConsultation(expert, salesManager) },
+    },
   });
   const dto = identity(overrides);
   return { lead, dto, path: `/expert/leads/${lead.id}/contract` };
@@ -100,9 +112,16 @@ function http(id: number, method: "get" | "post" | "patch", path: string) {
 }
 async function prepare(overrides = {}) {
   const f = await fixture(overrides);
-  await http(expert, "post", f.path).send(f.dto).expect(201);
+  const preparerId = await assignedContractFixture(prisma, f.lead.id, f.dto);
+  await contracts.prepareAssigned(preparerId, f.lead.id, f.dto);
+  await approveContractFileFixture(prisma, f.lead.id);
+  await prisma.leadContractFile.updateMany({ where: { leadId: f.lead.id }, data: { reviewedAt: new Date(signedAt) } });
   return f;
 }
+function finish(leadId: number, amount = 1500000, existingStudentId?: number) {
+  return finishSalesContract(prisma, contracts, payments, leadId, { amount, paidAt, existingStudentId });
+}
+
 before(async () => {
   Logger.overrideLogger(false);
   process.env.JWT_SECRET = secret;
@@ -114,7 +133,9 @@ before(async () => {
     update: {},
   });
   await prisma.role.update({ where: { code: "EXPERT" }, data: { permissions: { connect: { id: permission.id } } } });
+  await prisma.role.upsert({ where: { code: "SALES_MANAGER" }, create: { code: "SALES_MANAGER", name: "Sales manager" }, update: {} });
   expert = (await user("EXPERT")).id;
+  salesManager = (await user("SALES_MANAGER")).id;
   otherExpert = (await user("EXPERT")).id;
   admin = (await user("ADMIN")).id;
   mock.method(S3Client.prototype, "send", async (command: any) => {
@@ -183,7 +204,7 @@ const yearQuery = (year: number) => ({ dateFrom: `${year}-01-01T00:00:00Z`, date
 
 test("R03 paid CRM student is not lost even with backdated payment and DISCOVERY/NONE", async () => {
   const f = await prepare();
-  const r = await http(expert, "post", `${f.path}/confirm`).send({ signedAt, paidAt, amount: 1500000 }).expect(201);
+  const r = { body: await finish(f.lead.id) };
   await prisma.user.update({ where: { id: r.body.contract.studentId }, data: { createdAt: new Date("2026-02-01T00:00:00Z") } });
   const q = { dateFrom: "2026-02-01T00:00:00Z", dateTo: "2026-02-01T00:00:00Z" };
   const summary = await http(admin, "get", "/admin/analytics/summary").query(q).expect(200);
@@ -253,7 +274,7 @@ for (const role of ["STUDENT", "SCHOOLBOY"])
   test(`R04 ${role} reuse and manual payment are visible in summary/events/journey`, async () => {
     const s = await cohortStudent(role === "STUDENT" ? 2004 : 2005, {}, role);
     const f = await prepare({ email: s.email, phone: s.phoneNumber });
-    const r = await http(expert, "post", `${f.path}/confirm`).send({ signedAt, paidAt, amount: 1500000, existingStudentId: s.id }).expect(201);
+    const r = { body: await finish(f.lead.id, 1500000, s.id) };
     assert.equal(r.body.contract.studentId, s.id);
     const summary = await analytics.getSummary(yearQuery(role === "STUDENT" ? 2004 : 2005));
     assert.equal(summary.totalStudents, 1);

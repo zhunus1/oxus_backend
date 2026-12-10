@@ -1,49 +1,39 @@
-import { getLocalDateParts, zonedLocalToUtc } from "src/common/helpers/timezone";
+import { indexWorkdays } from "src/common/calendar/staff-calendar.repository";
+import { CALENDAR_DAY_MS, type DayRule, type StaffCalendar, staffDay, workDate } from "src/common/calendar/work-calendar";
 
-const SALES_TIMEZONE = "Asia/Almaty";
-const DEFAULT_SHIFT = { startMinute: 585, endMinute: 1140, breakStartMinute: 780, breakEndMinute: 840 };
+export const salesWorkDate = workDate;
+type CalendarInput = StaffCalendar | readonly DayRule[];
 
-type WorkdayOverride = {
-  date: Date;
-  isWorking: boolean;
-  startMinute: number;
-  endMinute: number;
-  breakStartMinute: number | null;
-  breakEndMinute: number | null;
-};
-
-/** Returns the Almaty calendar date encoded for a PostgreSQL DATE field. */
-export function salesWorkDate(at: Date) {
-  const { year, month, day } = getLocalDateParts(at, SALES_TIMEZONE);
-  return new Date(Date.UTC(year, month - 1, day));
+function calendar(input: CalendarInput): StaffCalendar {
+  return "individual" in input ? input : { individual: indexWorkdays(input), company: new Map(), week: null };
 }
 
-export function firstContactDeadline(acceptedAt: Date, overrides: readonly WorkdayOverride[]): Date {
-  return addSalesWorkingMinutes(acceptedAt, 30, overrides);
+export function firstContactDeadline(acceptedAt: Date, schedule: CalendarInput): Date {
+  return addSalesWorkingMinutes(acceptedAt, 30, schedule);
 }
 
-export function addSalesWorkingMinutes(acceptedAt: Date, minutes: number, overrides: readonly WorkdayOverride[]): Date {
-  const byDate = new Map(overrides.map(override => [override.date.getTime(), override]));
+export function isSalesWorkingTime(at: Date, schedule?: StaffCalendar | DayRule) {
+  const work = schedule && "individual" in schedule ? schedule : calendar(schedule ? [schedule] : []);
+  return staffDay(work, salesWorkDate(at)).windows.some(({ startTime, endTime }) => at >= startTime && at < endTime);
+}
+
+export function endOfSalesWorkday(at: Date, schedule: CalendarInput): Date {
+  const work = calendar(schedule);
+  for (let day = salesWorkDate(at); ; day = new Date(+day + CALENDAR_DAY_MS)) {
+    const end = staffDay(work, day).windows.at(-1)?.endTime;
+    if (end && end > at) return end;
+  }
+}
+
+export function addSalesWorkingMinutes(at: Date, minutes: number, schedule: CalendarInput): Date {
+  const work = calendar(schedule);
   let remaining = minutes * 60_000;
-  const day = salesWorkDate(acceptedAt);
-
-  for (; ; day.setUTCDate(day.getUTCDate() + 1)) {
-    const override = byDate.get(day.getTime());
-    if (!(override?.isWorking ?? day.getUTCDay() !== 0)) continue;
-    const shift = override ?? DEFAULT_SHIFT;
-    const windows =
-      shift.breakStartMinute !== null && shift.breakEndMinute !== null
-        ? [
-            [shift.startMinute, shift.breakStartMinute],
-            [shift.breakEndMinute, shift.endMinute],
-          ]
-        : [[shift.startMinute, shift.endMinute]];
-
-    const toTime = (minute: number) => zonedLocalToUtc(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), minute, SALES_TIMEZONE).getTime();
-    for (const [start, end] of windows) {
-      const from = Math.max(acceptedAt.getTime(), toTime(start));
-      const available = Math.max(0, toTime(end) - from);
-      if (available >= remaining) return new Date(from + remaining);
+  for (let day = salesWorkDate(at); ; day = new Date(+day + CALENDAR_DAY_MS)) {
+    for (const { startTime, endTime } of staffDay(work, day).windows) {
+      const start = Math.max(+at, +startTime);
+      const available = +endTime - start;
+      if (available <= 0) continue;
+      if (available >= remaining) return new Date(start + remaining);
       remaining -= available;
     }
   }

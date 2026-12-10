@@ -7,6 +7,8 @@ import { Public } from "src/modules/admin/auth/rbac/public.decorator";
 import { JwtAuthGuard } from "src/modules/admin/auth/rbac/auth.guard";
 import { RolesGuard } from "src/modules/admin/auth/rbac/roles.guard";
 import { Roles } from "src/modules/admin/auth/rbac/roles.decorator";
+import { Permissions } from "src/modules/admin/auth/rbac/permissions.decorator";
+import { COMPANY_DIRECTOR_ROLE, LEAD_PERMISSION, SALES_DIRECTOR_ROLE, SALES_MANAGER_ROLE } from "../domain/lead.constants";
 import type { UserRequest } from "src/modules/admin/auth/api/dtos/user-request";
 
 @ApiTags("Leads")
@@ -25,16 +27,18 @@ export class LeadController {
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles("EXPERT", "ADMIN")
+  @Roles("EXPERT", SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE)
+  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.RESPOND_EXPERT_CALL, LEAD_PERMISSION.READ_REPORTS)
   @Get()
-  @ApiOperation({ summary: "Get all leads (experts and admins only)" })
+  @ApiOperation({ summary: "List legacy inquiries accessible to the current commercial user" })
   @ApiResponse({ status: 200, description: "List of all leads" })
-  async findAll(): Promise<LeadEntity[]> {
-    return this.service.findAll();
+  async findAll(@Req() req: UserRequest): Promise<LeadEntity[]> {
+    return this.service.findAll(req.user.id);
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles("EXPERT", "ADMIN")
+  @Roles("EXPERT", SALES_MANAGER_ROLE)
+  @Permissions(LEAD_PERMISSION.MANAGE_OWN, LEAD_PERMISSION.RESPOND_EXPERT_CALL)
   @Patch(":id/contact")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: "Toggle contacted status for a lead" })

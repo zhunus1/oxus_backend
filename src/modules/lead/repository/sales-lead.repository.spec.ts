@@ -20,8 +20,11 @@ jest.mock("src/database/prisma.service", () => ({ PrismaService: class {} }));
 describe("SalesLeadRepository visibility and acceptance", () => {
   const findMany = jest.fn().mockResolvedValue([]);
   const queryRaw = jest.fn().mockResolvedValue([]);
+  const findCountries = jest.fn().mockResolvedValue([]);
   const prisma = {
+    user: { findFirst: jest.fn().mockResolvedValue({ role: { code: "SALES_MANAGER" } }) },
     lead: { findMany },
+    country: { findMany: findCountries },
     $transaction: jest.fn(),
     $queryRaw: queryRaw,
   } as unknown as PrismaService;
@@ -42,7 +45,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
     queryRaw.mockResolvedValueOnce([{ ids: [8], total: 1 }]);
 
     await expect(repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 })).resolves.toEqual({
-      data: [{ id: 8, status: "NEW", salesStage: "UNPROCESSED", title: "Заявка №8", createdAt }],
+      data: [{ id: 8, status: "NEW", salesStage: "UNPROCESSED", title: "Заявка №8", dealName: "Заявка №8", createdAt }],
       total: 1,
     });
     expect(queryRaw).toHaveBeenCalledTimes(1);
@@ -63,7 +66,21 @@ describe("SalesLeadRepository visibility and acceptance", () => {
     queryRaw.mockResolvedValueOnce([{ ids: [8], total: 1 }]).mockResolvedValueOnce([{ id: 13, city: "Алматы", locale: "ru" }]);
     const result = await repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 });
     expect(result).toEqual({
-      data: [{ ...original, title: "Fixture", city: "Алматы", grade: null, targetCountryIds: [], nextTask: null, taskProgress: { completed: 0, total: 0 } }],
+      data: [
+        {
+          ...original,
+          title: "Алматы",
+          dealName: "Заявка №8",
+          source: original.originSource,
+          city: "Алматы",
+          grade: null,
+          targetCountryIds: [],
+          targetCountry: null,
+          nextAction: null,
+          nextTask: null,
+          taskProgress: { completed: 0, total: 0 },
+        },
+      ],
       total: 1,
     });
     expect(lead).toEqual(original);
@@ -83,6 +100,10 @@ describe("SalesLeadRepository visibility and acceptance", () => {
           city: null,
           grade: null,
           targetCountryIds: [],
+          targetCountry: null,
+          source: null,
+          dealName: "Заявка №8",
+          nextAction: null,
           nextTask: null,
           taskProgress: { completed: 0, total: 0 },
         },
@@ -90,6 +111,22 @@ describe("SalesLeadRepository visibility and acceptance", () => {
       total: 1,
     });
     expect(queryRaw).toHaveBeenCalledTimes(2);
+  });
+
+  it("resolves countries once for the selected page and uses them in every automatic heading", async () => {
+    findMany.mockResolvedValue([
+      { id: 8, studentName: "Алмат", assignedSalesManagerId: 17, cityOverride: "Алматы", targetCountriesOverride: [5], submissions: [] },
+      { id: 9, studentName: "Алия", assignedSalesManagerId: 17, cityOverride: "Астана", targetCountriesOverride: [6], submissions: [] },
+    ]);
+    queryRaw.mockResolvedValueOnce([{ ids: [8, 9], total: 2 }]);
+    findCountries.mockResolvedValueOnce([
+      { id: 5, nameRu: "Германия" },
+      { id: 6, nameRu: "Канада" },
+    ]);
+    const result = await repository.list(17, { page: 1, limit: 10 });
+    expect(result.data.map(lead => lead.title)).toEqual(["Алмат — Алматы — Германия", "Алия — Астана — Канада"]);
+    expect(findCountries).toHaveBeenCalledTimes(1);
+    expect(findCountries).toHaveBeenCalledWith(expect.objectContaining({ where: { id: { in: [5, 6] } } }));
   });
 
   it("hydrates the selected page only for own leads and rows still in the unassigned queue", async () => {
@@ -100,10 +137,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
       expect.objectContaining({
         where: expect.objectContaining({
           id: { in: [8, 10] },
-          OR: [
-            { assignedSalesManagerId: 17 },
-            expect.objectContaining({ assignedSalesManagerId: null, status: LeadStatus.NEW, NOT: { migrationReview: { is: { resolvedAt: null } } } }),
-          ],
+          OR: [{ assignedSalesManagerId: 17 }, expect.objectContaining({ assignedSalesManagerId: null, status: LeadStatus.NEW })],
         }),
       }),
     );
@@ -139,7 +173,6 @@ describe("SalesLeadRepository visibility and acceptance", () => {
         assignedSalesManagerId: null,
         deletedAt: null,
         acceptedAt: null,
-        NOT: { migrationReview: { is: { resolvedAt: null } } },
       }),
       data: { assignedSalesManagerId: 17, acceptedAt: expect.any(Date), salesStage: "ASSIGNED" },
     });
@@ -175,7 +208,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
 
   it.each(["Әлия", null])("saves localizable name %s when creating and rescheduling a reminder", async displayName => {
     const scheduledFor = new Date("2026-09-20T10:00:00.000Z");
-    const lead = { id: 8, assignedSalesManagerId: 17, status: "NEW", displayName };
+    const lead = { id: 8, assignedSalesManagerId: 17, status: "NEW", displayName, submissions: [], tasks: [], callbacks: [], expertCalls: [] };
     const tx = {
       lead: { findFirst: jest.fn().mockResolvedValue(lead), update: jest.fn().mockResolvedValue(lead), findUniqueOrThrow: jest.fn().mockResolvedValue(lead) },
       leadExpertCall: { findMany: jest.fn().mockResolvedValue([]) },
@@ -190,7 +223,8 @@ describe("SalesLeadRepository visibility and acceptance", () => {
     };
     (prisma.$transaction as jest.Mock).mockImplementation(async operation => operation(tx));
 
-    await repository.createCallback(8, 17, scheduledFor);
+    const created = await repository.createCallback(8, 17, scheduledFor);
+    expect(created.lead.dealName).toBe("Заявка №8");
     await repository.updateCallback(4, 8, 17, { scheduledFor: new Date(scheduledFor.getTime() + 60_000) });
 
     expect(tx.notificationLog.create).toHaveBeenCalledTimes(2);

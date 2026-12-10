@@ -1,5 +1,5 @@
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
-import { Injectable, InternalServerErrorException, Logger, NotFoundException } from "@nestjs/common";
+import { ForbiddenException, Injectable, InternalServerErrorException, Logger, NotFoundException } from "@nestjs/common";
 import { LeadRepository } from "../repository/lead.repository";
 import { CreateLeadDto } from "../api/dto/create-lead.dto";
 import { LeadEntity } from "../api/dto/lead.entity";
@@ -30,22 +30,23 @@ export class LeadService {
     }
   }
 
-  async findAll(): Promise<LeadEntity[]> {
+  async findAll(actorId: number): Promise<LeadEntity[]> {
     try {
-      return await this.repo.findAll();
+      return await this.repo.findAll(actorId);
     } catch (err) {
+      if (err instanceof ForbiddenException) throw err;
       this.logger.error(messages.DATABASE_FETCH_ERROR(this.entity), err.stack);
       throw new InternalServerErrorException(messages.DATABASE_FETCH_ERROR(this.entity));
     }
   }
 
-  async markContacted(id: number, expertUserId: number): Promise<LeadEntity> {
+  async markContacted(id: number, actorId: number): Promise<LeadEntity> {
     try {
-      const lead = await this.repo.markContacted(id, expertUserId);
+      const lead = await this.repo.markContacted(id, actorId);
       if (!lead) throw new NotFoundException("Lead not found");
       return lead;
     } catch (err) {
-      if (err instanceof NotFoundException) throw err;
+      if (err instanceof NotFoundException || err instanceof ForbiddenException) throw err;
       this.logger.error(messages.DATABASE_UPDATE_ERROR(this.entity, id), err.stack);
       throw new InternalServerErrorException(messages.DATABASE_UPDATE_ERROR(this.entity, id));
     }

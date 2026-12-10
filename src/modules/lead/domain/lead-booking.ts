@@ -6,6 +6,8 @@ const CONSULTATION_MINUTES = 60;
 const BOOKING_STEP_MINUTES = 15;
 const BRIEF_BUFFER_MINUTES = 15;
 
+export const SALES_RESERVATION_MS = (CONSULTATION_MINUTES + BRIEF_BUFFER_MINUTES) * 60_000;
+
 export function expertReservedUntil(endTime: Date) {
   return new Date(endTime.getTime() + BRIEF_BUFFER_MINUTES * 60_000);
 }

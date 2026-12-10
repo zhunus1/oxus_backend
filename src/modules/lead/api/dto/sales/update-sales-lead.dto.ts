@@ -1,12 +1,103 @@
 import { ApiPropertyOptional } from "@nestjs/swagger";
 import { Transform } from "class-transformer";
-import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from "class-validator";
-import { LeadContactChannel, LeadInquiryType, SalesQualification } from "generated/prisma/enums";
-import { SALES_OFFICE_CODES } from "../../../domain/lead.constants";
+import { ArrayMaxSize, ArrayUnique, IsArray, IsBoolean, IsEmail, IsEnum, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from "class-validator";
+import { LeadContactChannel, LeadInquiryType, LeadStudyAbroadPlan, SalesQualification } from "generated/prisma/enums";
+import { LEAD_SOURCE, SALES_DESIGN_LEAD_SOURCES, SALES_OFFICE_CODES } from "../../../domain/lead.constants";
 
 const trim = ({ value }: { value: unknown }) => (typeof value === "string" ? value.trim() : value);
 
 export class UpdateSalesLeadDto {
+  @ApiPropertyOptional({ type: String, nullable: true, description: "Editable deal name. Null restores Заявка №ID. The automatic title is independent." })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  dealName?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: "First name of the deal's primary contact" })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  firstName?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  lastName?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: "Primary contact phone, used for calls and Wazzup" })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(50)
+  phone?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === "string" ? value.trim().toLowerCase() : value))
+  @IsEmail()
+  @MaxLength(320)
+  email?: string | null;
+
+  @ApiPropertyOptional({ enum: ["parent", "student"], nullable: true })
+  @IsOptional()
+  @IsIn(["parent", "student"])
+  role?: "parent" | "student" | null;
+
+  @ApiPropertyOptional({
+    enum: LeadStudyAbroadPlan,
+    nullable: true,
+    description: "PREPARING — Да, уже готовлюсь; NEEDS_GUIDANCE — Хочу, но не знаю с чего начать; CONSIDERING — Пока рассматриваю варианты; NOT_PLANNING — Нет",
+  })
+  @IsOptional()
+  @IsEnum(LeadStudyAbroadPlan)
+  studyAbroadPlan?: LeadStudyAbroadPlan | null;
+
+  @ApiPropertyOptional({
+    type: String,
+    enum: [...SALES_DESIGN_LEAD_SOURCES.map(source => source.code), LEAD_SOURCE.OFFICE_MANUAL, LEAD_SOURCE.WHATSAPP],
+    nullable: true,
+    description: "Active LeadSource code. Changes only the current source; original provenance is retained.",
+  })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  @IsIn([...SALES_DESIGN_LEAD_SOURCES.map(source => source.code), LEAD_SOURCE.OFFICE_MANUAL, LEAD_SOURCE.WHATSAPP])
+  source?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: "Первоначальный источник — free text entered by the manager" })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(2000)
+  originalSourceText?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(2000)
+  sourceDetails?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: "UTM text from the single form field" })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(4000)
+  utmTags?: string | null;
+
   @ApiPropertyOptional({ type: String, nullable: true })
   @IsOptional()
   @Transform(trim)
@@ -54,11 +145,16 @@ export class UpdateSalesLeadDto {
   @IsEnum(LeadContactChannel)
   contactChannel?: LeadContactChannel | null;
 
-  @ApiPropertyOptional({ type: [Number], nullable: true, description: "Country IDs. Null restores the questionnaire preference. An empty array clears the selection." })
+  @ApiPropertyOptional({
+    type: [Number],
+    nullable: true,
+    description:
+      "At most one country ID. Null restores an unambiguous questionnaire choice; [] clears it. Historical multiple choices are preserved in the original questionnaire.",
+  })
   @IsOptional()
   @IsArray()
   @ArrayUnique()
-  @ArrayMaxSize(30)
+  @ArrayMaxSize(1)
   @IsInt({ each: true })
   @Min(1, { each: true })
   @Max(2_147_483_647, { each: true })
@@ -91,6 +187,14 @@ export class UpdateSalesLeadDto {
   @IsNotEmpty()
   @MaxLength(2000)
   inquiryRequest?: string | null;
+
+  @ApiPropertyOptional({ type: String, nullable: true, description: "People involved in the family's decision" })
+  @IsOptional()
+  @Transform(trim)
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  decisionParticipants?: string | null;
 
   @ApiPropertyOptional({ enum: SalesQualification, nullable: true })
   @IsOptional()

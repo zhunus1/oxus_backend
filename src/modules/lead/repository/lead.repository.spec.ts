@@ -1,27 +1,31 @@
 import type { PrismaService } from "src/database/prisma.service";
 import { LeadRepository } from "./lead.repository";
 
+jest.mock("generated/prisma/client", () => ({ Prisma: { TransactionIsolationLevel: { Serializable: "Serializable" } } }));
+
 jest.mock("src/database/prisma.service", () => ({ PrismaService: class {} }));
 
 describe("LeadRepository legacy API isolation", () => {
   const findMany = jest.fn();
   const findFirst = jest.fn();
   const update = jest.fn();
-  const prisma = { lead: { findMany, findFirst, update } } as unknown as PrismaService;
+  const findActor = jest.fn();
+  const prisma = { user: { findFirst: findActor }, lead: { findMany, findFirst, update }, $transaction: jest.fn(async operation => operation(prisma)) } as unknown as PrismaService;
   const repository = new LeadRepository();
   Object.assign(repository, { prisma });
 
   beforeEach(() => {
     jest.clearAllMocks();
     findMany.mockResolvedValue([]);
+    findActor.mockResolvedValue({ role: { code: "EXPERT" } });
   });
 
   it("does not expose landing or office CRM leads through the old expert endpoint", async () => {
-    await repository.findAll();
+    await repository.findAll(17);
 
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { originSource: { code: "legacy-contact-form" }, deletedAt: null },
+        where: { originSource: { code: "legacy-contact-form" }, deletedAt: null, assignedExpertUserId: 17 },
       }),
     );
   });
@@ -46,7 +50,7 @@ describe("LeadRepository legacy API isolation", () => {
       },
     ]);
 
-    const [lead] = await repository.findAll();
+    const [lead] = await repository.findAll(17);
 
     expect(lead.phone).toBe("+77001234567");
     expect(lead).not.toHaveProperty("phoneNumber");

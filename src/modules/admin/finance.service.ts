@@ -1,9 +1,11 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { confirmedLeadReceipt, confirmedLeadRefund } from "src/modules/lead/domain/sales-payment-receipts";
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import { ContractStatus, Prisma } from "generated/prisma/client";
 import { PrismaService } from "src/database/prisma.service";
+import type { FinanceCashFlowQueryDto } from "./api/dto/finance-cash-flow-query.dto";
 import type { FinanceContractsQueryDto } from "./api/dto/finance-contracts-query.dto";
 import { pageBounds, PageQueryDto } from "src/common/dto/page-query.dto";
-import { expertEarningsTotalsQuery } from "./finance-earnings.query";
+import { contractFinanceReceipts, expertEarningsTotalsQuery } from "./finance-earnings.query";
 
 export type ContractWithDetailsDto = {
   id: string;
@@ -22,6 +24,8 @@ export type ContractWithDetailsDto = {
   } | null;
   amount: number;
   paidAmount: number;
+  grossPaidAmount: number;
+  refundedAmount: number;
   remainingAmount: number;
   currency: string;
   subscriptionTier: string;
@@ -31,6 +35,21 @@ export type ContractWithDetailsDto = {
   paidAt: string | null;
   createdAt: string;
 };
+
+const financeLead = (now: Date) =>
+  ({
+    select: {
+      assignedExpertUser: { select: { id: true, firstname: true, lastname: true, email: true } },
+      paymentReceipts: { where: confirmedLeadReceipt(now), select: { amount: true, currency: true } },
+      paymentRefunds: { where: confirmedLeadRefund(now), select: { amount: true, currency: true } },
+      contractDraft: { select: { reviewFile: { select: { signatures: { where: { party: "COMPANY" }, select: { fileId: true } } } } } },
+    },
+  }) satisfies Prisma.LeadDefaultArgs;
+
+const companySignature = { reviewFile: { signatures: { some: { party: "COMPANY" } } } } satisfies Prisma.LeadContractDraftWhereInput;
+const financeExpert = (expertId: number): Prisma.ContractWhereInput => ({
+  OR: [{ signedByUserId: expertId, NOT: { lead: { contractDraft: companySignature } } }, { lead: { assignedExpertUserId: expertId, contractDraft: companySignature } }],
+});
 
 @Injectable()
 export class FinanceService {
@@ -47,6 +66,7 @@ export class FinanceService {
     expertSignedAt: Date | null;
     paidAt: Date | null;
     createdAt: Date;
+    lead?: Prisma.LeadGetPayload<ReturnType<typeof financeLead>> | null;
     installments?: { amount: Prisma.Decimal; paidAt: Date | null }[];
     student: { id: number; firstname: string; lastname: string; email: string };
     signedByUser: {
@@ -56,21 +76,23 @@ export class FinanceService {
       email: string;
     } | null;
   }): ContractWithDetailsDto {
-    const paidAmount = row.installments?.length
-      ? row.installments
-          .filter(item => item.paidAt)
-          .reduce((sum, item) => sum.add(item.amount), new Prisma.Decimal(0))
-          .toNumber()
-      : row.status === ContractStatus.PAID
-        ? row.price
-        : 0;
+    const canonical = Boolean(row.lead?.contractDraft?.reviewFile?.signatures.length);
+    const receipts = row.lead?.paymentReceipts.filter(item => item.currency === row.currency) ?? [];
+    const historical = row.installments?.length
+      ? row.installments.filter(item => item.paidAt).reduce((sum, item) => sum.add(item.amount), new Prisma.Decimal(0))
+      : new Prisma.Decimal(!canonical && row.status === ContractStatus.PAID && !receipts.length ? row.price : 0);
+    const gross = receipts.reduce((sum, item) => sum.add(item.amount), historical);
+    const refunded = (row.lead?.paymentRefunds ?? []).filter(item => item.currency === row.currency).reduce((sum, item) => sum.add(item.amount), new Prisma.Decimal(0));
+    const net = gross.minus(refunded);
     return {
-      paidAmount,
-      remainingAmount: new Prisma.Decimal(row.price).sub(paidAmount).toNumber(),
+      paidAmount: net.toNumber(),
+      grossPaidAmount: gross.toNumber(),
+      refundedAmount: refunded.toNumber(),
+      remainingAmount: Prisma.Decimal.max(0, new Prisma.Decimal(row.price).minus(net)).toNumber(),
       id: row.id,
       contractNumber: row.contractNumber,
       student: row.student,
-      expert: row.signedByUser,
+      expert: canonical ? (row.lead?.assignedExpertUser ?? null) : row.signedByUser,
       amount: row.price,
       currency: row.currency,
       subscriptionTier: row.subscriptionTier,
@@ -85,7 +107,7 @@ export class FinanceService {
   private buildWhere(q: FinanceContractsQueryDto): Prisma.ContractWhereInput {
     const where: Prisma.ContractWhereInput = {};
     if (q.status) where.status = q.status;
-    if (q.expertId) where.signedByUserId = q.expertId;
+    if (q.expertId) Object.assign(where, financeExpert(q.expertId));
     if (q.studentId) where.studentId = q.studentId;
     if (q.dateFrom || q.dateTo) {
       where.createdAt = {};
@@ -121,6 +143,7 @@ export class FinanceService {
         orderBy,
         include: {
           installments: { select: { amount: true, paidAt: true } },
+          lead: financeLead(new Date()),
           student: {
             select: { id: true, firstname: true, lastname: true, email: true },
           },
@@ -153,24 +176,22 @@ export class FinanceService {
         count: bigint;
         price: Prisma.Decimal;
         paid: Prisma.Decimal;
+        unpaid: Prisma.Decimal;
+        fullyPaidCount: bigint;
       }[]
     >`
-      SELECT c."signedByUserId" AS "expertId", c.currency, c.status, COUNT(*) AS count,
-        SUM(c.price::numeric) AS price,
-        SUM(CASE WHEN i."contractId" IS NOT NULL THEN i.paid
-          WHEN c.status = 'PAID' THEN c.price::numeric ELSE 0 END) AS paid
-      FROM "Contract" c
-      LEFT JOIN (
-        SELECT "contractId", COALESCE(SUM(amount) FILTER (WHERE "paidAt" IS NOT NULL), 0) AS paid
-        FROM "ContractInstallment" GROUP BY "contractId"
-      ) i ON i."contractId" = c.id
-      GROUP BY c."signedByUserId", c.currency, c.status
+      SELECT totals."expertId", totals.currency, totals.status, COUNT(*) AS count,
+        SUM(totals.price) AS price, SUM(totals.paid) AS paid,
+        SUM(CASE WHEN totals.status IN ('SIGNED', 'PAID') THEN GREATEST(totals.price - totals.paid, 0) ELSE 0 END) AS unpaid,
+        COUNT(*) FILTER (WHERE totals.status IN ('SIGNED', 'PAID') AND totals.paid >= totals.price) AS "fullyPaidCount"
+      FROM (${contractFinanceReceipts(new Date())}) totals
+      GROUP BY totals."expertId", totals.currency, totals.status
     `;
     const financialRows = rows.map(row => ({
       ...row,
       totalSignedAmount: ["SIGNED", "PAID"].includes(row.status) ? row.price : 0,
       totalPaidAmount: row.paid,
-      signedUnpaidAmount: row.status === ContractStatus.SIGNED ? new Prisma.Decimal(row.price).sub(row.paid) : 0,
+      signedUnpaidAmount: row.unpaid,
     }));
     const expertIds = [...new Set(rows.filter(row => row.expertId !== null && ["SIGNED", "PAID"].includes(row.status)).map(row => row.expertId!))];
     const [experts, expertOptions] = await Promise.all([
@@ -190,7 +211,7 @@ export class FinanceService {
     return {
       ...moneySummary(financialRows),
       totalSignedContracts: (countByStatus.SIGNED ?? 0) + (countByStatus.PAID ?? 0),
-      paidContractsCount: countByStatus.PAID ?? 0,
+      paidContractsCount: rows.reduce((sum, row) => sum + Number(row.fullyPaidCount), 0),
       totalContracts: rows.reduce((sum, row) => sum + Number(row.count), 0),
       expertsWithContracts: new Set(rows.filter(row => row.expertId !== null).map(row => row.expertId)).size,
       countByStatus,
@@ -201,9 +222,49 @@ export class FinanceService {
           ...expert,
           ...moneySummary(own),
           contractCount: own.filter(row => ["SIGNED", "PAID"].includes(row.status)).reduce((sum, row) => sum + Number(row.count), 0),
-          paidContractCount: own.filter(row => row.status === "PAID").reduce((sum, row) => sum + Number(row.count), 0),
+          paidContractCount: own.reduce((sum, row) => sum + Number(row.fullyPaidCount), 0),
         };
       }),
+    };
+  }
+
+  async getCashFlow(query: FinanceCashFlowQueryDto) {
+    const from = query.from ? new Date(query.from) : null;
+    const to = query.to ? new Date(query.to) : null;
+    if ((from && !Number.isFinite(+from)) || (to && !Number.isFinite(+to)) || (from && to && from >= to)) {
+      throw new BadRequestException("Provide an ascending operation date range");
+    }
+    const now = new Date();
+    const rows = await this.prisma.$queryRaw<{ currency: string; gross: Prisma.Decimal; refunded: Prisma.Decimal }[]>`
+      WITH operations AS (
+        SELECT "leadId", currency, amount, "paidAt" AS "occurredAt", false AS refund
+        FROM "LeadPaymentReceipt"
+        WHERE "confirmedById" IS NOT NULL AND "confirmedAt" <= ${now}
+        UNION ALL
+        SELECT l.id, c.currency, i.amount, i."paidAt", false
+        FROM "ContractInstallment" i JOIN "Contract" c ON c.id = i."contractId" JOIN "Lead" l ON l."contractId" = c.id
+        WHERE i."confirmedByUserId" IS NOT NULL AND i."confirmedAt" <= ${now} AND i.amount > 0
+        UNION ALL
+        SELECT "leadId", currency, amount, "refundedAt", true FROM "LeadPaymentRefund"
+        WHERE "confirmedById" IS NOT NULL AND "confirmedAt" <= ${now}
+      )
+      SELECT o.currency, COALESCE(SUM(o.amount) FILTER (WHERE NOT o.refund), 0) AS gross,
+             COALESCE(SUM(o.amount) FILTER (WHERE o.refund), 0) AS refunded
+      FROM operations o JOIN "Lead" l ON l.id = o."leadId"
+      WHERE o."occurredAt" <= ${now}
+        ${from ? Prisma.sql`AND o."occurredAt" >= ${from}` : Prisma.empty}
+        ${to ? Prisma.sql`AND o."occurredAt" < ${to}` : Prisma.empty}
+        ${query.currency ? Prisma.sql`AND o.currency = ${query.currency}` : Prisma.empty}
+        ${query.managerId ? Prisma.sql`AND l."assignedSalesManagerId" = ${query.managerId}` : Prisma.empty}
+      GROUP BY o.currency ORDER BY o.currency
+    `;
+    return {
+      byCurrency: rows.map(row => ({
+        currency: row.currency,
+        grossPaidAmount: row.gross.toString(),
+        refundedAmount: row.refunded.toString(),
+        netPaidAmount: row.gross.minus(row.refunded).toString(),
+      })),
     };
   }
 
@@ -219,12 +280,13 @@ export class FinanceService {
 
     const [contracts, groups] = await this.prisma.$transaction([
       this.prisma.contract.findMany({
-        where: { signedByUserId: expertId },
+        where: financeExpert(expertId),
         skip,
         take: limit,
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
         include: {
           installments: { select: { amount: true, paidAt: true } },
+          lead: financeLead(new Date()),
           student: {
             select: { id: true, firstname: true, lastname: true, email: true },
           },

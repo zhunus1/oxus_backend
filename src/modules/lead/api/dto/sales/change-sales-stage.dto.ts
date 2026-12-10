@@ -1,10 +1,14 @@
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
 import { Transform } from "class-transformer";
-import { IsEnum, IsNotEmpty, IsOptional, IsString, MaxLength } from "class-validator";
+import { IsEnum, IsIn, IsNotEmpty, IsOptional, IsString, MaxLength } from "class-validator";
 import { SalesStage } from "generated/prisma/enums";
 
 export class ChangeSalesStageDto {
-  @ApiProperty({ enum: SalesStage })
+  @ApiProperty({
+    enum: SalesStage,
+    description:
+      "IN_PROGRESS requires recorded dialogue (contact attempt or successful Kcell call), qualification and a next action. Payment/consultation stages use their existing factual workflows.",
+  })
   @IsEnum(SalesStage)
   salesStage: SalesStage;
 
@@ -20,4 +24,9 @@ export class ChangeSalesStageDto {
   @IsNotEmpty()
   @MaxLength(2000)
   reason?: string;
+
+  @ApiPropertyOptional({ enum: ["NO_ANSWER"] })
+  @IsOptional()
+  @IsIn(["NO_ANSWER"])
+  closeReasonCode?: "NO_ANSWER";
 }

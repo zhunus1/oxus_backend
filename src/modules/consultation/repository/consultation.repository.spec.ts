@@ -91,6 +91,10 @@ describe("ConsultationRepository expert meeting lists", () => {
   it("serializes reservations and refuses to create a consultation over a Sales call", async () => {
     const transactionClient = {
       $executeRaw: jest.fn().mockResolvedValue(1),
+      expertSchedule: { findMany: jest.fn().mockResolvedValue([{ dayOfWeek: 2, startMinute: 0, endMinute: 1440 }]) },
+      expertWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      companyWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      staffWorkWeek: { findUnique: jest.fn().mockResolvedValue(null) },
       consultation: {
         findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn(),
@@ -109,6 +113,7 @@ describe("ConsultationRepository expert meeting lists", () => {
       clientId: 7,
       consultantId: 42,
       expertUserId: 23,
+      expertTimezone: "UTC",
       startTime: "2026-09-01T10:00:00.000Z",
       endTime: "2026-09-01T10:30:00.000Z",
       status: ConsultationStatus.REQUESTED,
@@ -131,6 +136,10 @@ describe("ConsultationRepository expert meeting lists", () => {
     const created = { id: 101 };
     const transactionClient = {
       $executeRaw: jest.fn().mockResolvedValue(1),
+      expertSchedule: { findMany: jest.fn().mockResolvedValue([{ dayOfWeek: 2, startMinute: 0, endMinute: 1440 }]) },
+      expertWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      companyWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      staffWorkWeek: { findUnique: jest.fn().mockResolvedValue(null) },
       consultation: {
         findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockResolvedValue(created),
@@ -148,6 +157,7 @@ describe("ConsultationRepository expert meeting lists", () => {
         clientId: 7,
         consultantId: 42,
         expertUserId: 23,
+        expertTimezone: "UTC",
         packageId: 9,
         startTime: "2026-09-01T10:00:00.000Z",
         endTime: "2026-09-01T10:30:00.000Z",

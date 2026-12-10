@@ -1,5 +1,6 @@
 /** Requires nest build and a disposable local *_test PostgreSQL database. Sends no real mail. */
 import "reflect-metadata";
+import { bookingQualification, plannedParticipants } from "./sales-fixtures";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -36,11 +37,16 @@ async function book() {
   const expert = await user("EXPERT");
   await prisma.consultantProfile.create({ data: { userId: expert.id, isActive: true } });
   await prisma.expertSchedule.createMany({ data: Array.from({ length: 7 }, (_, index) => ({ expertId: expert.id, dayOfWeek: index + 1, startMinute: 0, endMinute: 1440 })) });
-  const lead = await prisma.lead.create({ data: { displayName: "Иван Петров", assignedSalesManagerId: managerId } });
+  const lead = await prisma.lead.create({ data: { ...bookingQualification, displayName: "Иван Петров", assignedSalesManagerId: managerId } });
   const startTime = new Date();
   startTime.setUTCDate(startTime.getUTCDate() + 2);
   startTime.setUTCHours(10, 0, 0, 0);
-  const call = await calls.create(managerId, lead.id, { expertUserId: expert.id, startTime: startTime.toISOString(), endTime: new Date(+startTime + 1800_000).toISOString() });
+  const call = await calls.create(managerId, lead.id, {
+    expertUserId: expert.id,
+    startTime: startTime.toISOString(),
+    endTime: new Date(+startTime + 1800_000).toISOString(),
+    plannedParticipants,
+  });
   const notifications = await prisma.notificationLog.findMany({ where: { leadId: lead.id, channel: "EMAIL" }, orderBy: { id: "asc" } });
   return { expert, lead, call, assigned: notifications[0], reminder: notifications[1] };
 }
@@ -255,4 +261,26 @@ test("a transient database read failure releases the delivery lease for a timely
   assert.equal(row.deliveryLeaseUntil, null);
   assert.equal(row.deliveryAttempts, 0);
   assert(row.nextAttemptAt > new Date());
+});
+
+test("manual rescheduling of a recovered legacy call checks and moves its 75-minute reservation", async () => {
+  const { call, lead, expert } = await book();
+  const oldReserve = new Date(+call.startTime + 75 * 60000);
+  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { reservedUntil: oldReserve } });
+  const start = new Date(+call.startTime + 3 * 3600000),
+    end = new Date(+start + 30 * 60000);
+  const busy = await prisma.consultation.create({
+    data: {
+      consultantProfileId: (await prisma.consultantProfile.findUniqueOrThrow({ where: { userId: expert.id } })).id,
+      clientId: managerId,
+      startTime: new Date(+start + 60 * 60000),
+      endTime: new Date(+start + 90 * 60000),
+    },
+  });
+  const move = () => calls.update(managerId, lead.id, call.id, { startTime: start.toISOString(), endTime: end.toISOString() });
+  await assert.rejects(move(), { message: "This expert slot is already booked" });
+  assert.deepEqual((await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } })).reservedUntil, oldReserve);
+  await prisma.consultation.update({ where: { id: busy.id }, data: { status: "CANCELLED" } });
+  await move();
+  assert.deepEqual((await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } })).reservedUntil, new Date(+start + 75 * 60000));
 });

@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { MinioService } from "./minio.service";
+import { ContractDraftStorageService } from "./contract-draft-storage.service";
 import { StudentDocumentStorageService } from "./student-document-storage.service";
 import { STUDENT_DOCUMENT_DOCX_MIME, STUDENT_DOCUMENT_MAX_BYTES, STUDENT_DOCUMENT_MULTIPART_LIMITS, validateStudentDocumentFile } from "./student-document-file";
 
@@ -227,6 +228,18 @@ describe("student document storage failures and isolation", () => {
     const put = send.mock.calls.find(([command]) => command instanceof PutObjectCommand)![0];
     expect(put.input).toMatchObject({ Bucket: "uploads-student-documents", Key: result.fileKey, IfNoneMatch: "*", ContentType: "application/pdf" });
     expect(put.input.ACL).toBeUndefined();
+  });
+  it("isolates contract drafts in a different private bucket and rejects student document keys", async () => {
+    const contracts = new ContractDraftStorageService({ getBucketName: () => "uploads", getS3Client: () => ({ send }) } as unknown as MinioService);
+    const result = await contracts.uploadPrivateDocument(fixture());
+    const put = send.mock.calls.find(([command]) => command instanceof PutObjectCommand)![0];
+    expect(result.fileKey).toMatch(/^contract-drafts\//);
+    expect(put.input).toMatchObject({ Bucket: "uploads-contract-drafts", Key: result.fileKey, IfNoneMatch: "*" });
+    await expect(contracts.streamPrivateDocument(key)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.streamPrivateDocument(result.fileKey)).rejects.toBeInstanceOf(BadRequestException);
+    const loaded = await contracts.streamPrivateDocument(result.fileKey);
+    expect(loaded.contentType).toBe("application/pdf");
+    loaded.stream.destroy();
   });
   it("owns validated bytes while awaiting bucket I/O", async () => {
     const file = fixture();

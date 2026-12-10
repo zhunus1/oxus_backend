@@ -16,6 +16,7 @@ import { USER_JOURNEY_EVENT } from "src/modules/user-journey/user-journey.consta
 import { MEETING_BOOKING_MIN_LEAD_HOURS, MEETING_BOOKING_MIN_LEAD_MS } from "src/common/constants/booking.constants";
 import { SmsService } from "src/modules/sms/sms.service";
 import { ExpertMeetingHistoryQueryDto } from "../api/dto/expert-meeting-history-query.dto";
+import { workDate } from "src/common/calendar/work-calendar";
 
 type ExpertMeeting = Awaited<ReturnType<ConsultationRepository["findByConsultantProfileId"]>>[number];
 
@@ -128,50 +129,6 @@ export class ConsultationService {
       this.logger.error(`Error fetching consultations: ${error}`);
       throw new InternalServerErrorException(messages.DATABASE_FETCH_ERROR(this.entityName));
     }
-  }
-
-  private getLocalDateParts(date: Date, timeZone: string) {
-    const formatter = new Intl.DateTimeFormat("en-CA", {
-      timeZone,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      weekday: "short",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    });
-
-    const parts = formatter.formatToParts(date);
-
-    const year = Number(parts.find(p => p.type === "year")?.value);
-    const month = Number(parts.find(p => p.type === "month")?.value);
-    const day = Number(parts.find(p => p.type === "day")?.value);
-    const hour = Number(parts.find(p => p.type === "hour")?.value);
-    const minute = Number(parts.find(p => p.type === "minute")?.value);
-    const weekdayShort = parts.find(p => p.type === "weekday")?.value;
-
-    const weekdayMap: Record<string, number> = {
-      Mon: 1,
-      Tue: 2,
-      Wed: 3,
-      Thu: 4,
-      Fri: 5,
-      Sat: 6,
-      Sun: 7,
-    };
-
-    return {
-      year,
-      month,
-      day,
-      dayOfWeek: weekdayMap[weekdayShort ?? "Mon"],
-      minuteOfDay: hour * 60 + minute,
-    };
-  }
-
-  private isInsideScheduleBlock(startMinute: number, endMinute: number, schedule: { startMinute: number; endMinute: number }[]) {
-    return schedule.some(block => startMinute >= block.startMinute && endMinute <= block.endMinute);
   }
 
   /** Books a student consultation, preserving domain conflicts from transactional persistence. */
@@ -294,23 +251,8 @@ export class ConsultationService {
 
     const expertTimezone = consultantProfile.user.timezone ?? "Asia/Almaty";
 
-    const localStart = this.getLocalDateParts(startTime, expertTimezone);
-    const localEnd = this.getLocalDateParts(endTime, expertTimezone);
-
-    if (localStart.year !== localEnd.year || localStart.month !== localEnd.month || localStart.day !== localEnd.day) {
+    if (+workDate(startTime, expertTimezone) !== +workDate(endTime, expertTimezone)) {
       throw new BadRequestException("A consultation must start and end on the same local day");
-    }
-
-    const daySchedule = await this.consultationRepo.findExpertScheduleByUserIdAndDay(consultantProfile.user.id, localStart.dayOfWeek);
-
-    if (daySchedule.length === 0) {
-      throw new BadRequestException("Expert is not available on this day");
-    }
-
-    const isInsideSchedule = this.isInsideScheduleBlock(localStart.minuteOfDay, localEnd.minuteOfDay, daySchedule);
-
-    if (!isInsideSchedule) {
-      throw new BadRequestException("Requested time is outside expert schedule");
     }
 
     const consultation = await this.consultationRepo.createIfExpertAvailable({
@@ -323,6 +265,7 @@ export class ConsultationService {
       studentId: studentUserId,
       expertId: portrait.consultantProfileId,
       expertUserId: consultantProfile.user.id,
+      expertTimezone,
     });
 
     if (!consultation) {

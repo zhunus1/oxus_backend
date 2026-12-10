@@ -1,12 +1,16 @@
+import { SalesTimelineQueryDto } from "./dto/sales/sales-timeline.dto";
+import { salesTimelineResponse } from "./dto/sales/sales-timeline.response";
+import { WazzupMessageDto } from "src/modules/wazzup/wazzup-message.dto";
+import { salesDealListResponse, salesDealResponse, salesTaskResponse, salesVisibleDealResponse } from "src/common/openapi/flow-responses";
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
-import { ApiConflictResponse, ApiNotFoundResponse, ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
+import { ApiBearerAuth, ApiExtraModels, ApiCreatedResponse, ApiConflictResponse, ApiNotFoundResponse, ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { LeadContactChannel } from "generated/prisma/enums";
 import type { UserRequest } from "src/modules/admin/auth/api/dtos/user-request";
 import { JwtAuthGuard } from "src/modules/admin/auth/rbac/auth.guard";
 import { Permissions } from "src/modules/admin/auth/rbac/permissions.decorator";
 import { Roles } from "src/modules/admin/auth/rbac/roles.decorator";
 import { RolesGuard } from "src/modules/admin/auth/rbac/roles.guard";
-import { LEAD_PERMISSION, SALES_MANAGER_ROLE } from "../domain/lead.constants";
+import { COMPANY_DIRECTOR_ROLE, LEAD_PERMISSION, SALES_DIRECTOR_ROLE, SALES_MANAGER_ROLE } from "../domain/lead.constants";
 import { SalesLeadService } from "../service/sales-lead.service";
 import { CreateLeadCallbackDto } from "./dto/sales/create-lead-callback.dto";
 import { CreateManualLeadDto } from "./dto/sales/create-manual-lead.dto";
@@ -23,6 +27,7 @@ import { ChangeSalesStageDto } from "./dto/sales/change-sales-stage.dto";
 import { AcceptSalesOfferDto } from "./dto/sales/accept-sales-offer.dto";
 
 @ApiTags("Sales Leads")
+@ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(SALES_MANAGER_ROLE)
 @Controller("sales")
@@ -33,12 +38,14 @@ export class SalesLeadController {
   ) {}
 
   @Get("leads")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE)
+  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS)
   @ApiOperation({
-    summary: "List leads visible to the current Sales Manager",
+    summary: "List deals visible to the current manager or commercial director",
     description:
-      "Filter by salesStage for a Kanban column and by city, branchCode or contactChannel for owned deals. Open migration reviews stay out of Kanban and the shared queue. Owned leads include profile fields, assignedSalesManager.avatarUrl (nullable), the earliest open task and task progress. Unassigned leads return only id, status, salesStage, title and createdAt.",
+      "Filter by salesStage for a Kanban column and by city, branchCode or contactChannel for owned deals. Owned leads include profile fields, assignedSalesManager.avatarUrl (nullable), the earliest open task and task progress. Managers receive unassigned previews with only id, status, salesStage, title, dealName and createdAt. Sales and company directors with SALES_REPORTS_READ receive full deal data across owners.",
   })
+  @ApiOkResponse({ schema: salesDealListResponse })
   list(@Req() req: UserRequest, @Query() query: SalesLeadQueryDto) {
     return this.service.list(req.user.id, query);
   }
@@ -65,7 +72,7 @@ export class SalesLeadController {
 
   @Get("lead-sources")
   @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
-  @ApiOperation({ summary: "List enabled original lead sources for the source filter" })
+  @ApiOperation({ summary: "List enabled sources for current-source editing and filtering" })
   sources() {
     return this.service.sources();
   }
@@ -98,7 +105,10 @@ export class SalesLeadController {
   }
 
   @Get("leads/:id")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE)
+  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS)
+  @ApiOperation({ summary: "Read a visible deal; commercial directors with report permission may read across owners" })
+  @ApiOkResponse({ schema: salesVisibleDealResponse })
   detail(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {
     return this.service.detail(req.user.id, id);
   }
@@ -106,6 +116,7 @@ export class SalesLeadController {
   @Patch("leads/:id")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
   @ApiOperation({ summary: "Update an owned lead's working details and record the changes in its activity history" })
+  @ApiOkResponse({ schema: salesDealResponse })
   updateDetails(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: UpdateSalesLeadDto) {
     return this.service.updateDetails(req.user.id, id, dto);
   }
@@ -131,14 +142,24 @@ export class SalesLeadController {
 
   @Post("leads/:id/tasks")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
-  @ApiOperation({ summary: "Create a manual task on an owned deal" })
+  @ApiOperation({
+    summary: "Create a manual task on an owned deal",
+    description:
+      "requestId is required: reuse on retries; use a new UUID for intentional Repeat. reminderOffsets defaults to [0,15]; zero is mandatory. Expired positive intervals are skipped; at-time delivery reuses LEAD_TASK_OVERDUE. Full task data is also available in GET /sales/leads/:id.",
+  })
+  @ApiCreatedResponse({ schema: salesTaskResponse })
   createTask(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: CreateSalesTaskDto) {
     return this.service.createTask(req.user.id, id, dto);
   }
 
   @Patch("leads/:id/tasks/:taskId")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
-  @ApiOperation({ summary: "Edit a manual task or change its completion", description: "Automatic tasks only support completion changes." })
+  @ApiOperation({
+    summary: "Edit a manual task or change its completion",
+    description:
+      "Automatic tasks keep their regulatory deadlines and reminders. Manual tasks support reminderOffsets; zero is mandatory. Completing/rescheduling cancels pending old reminders and preserves sent history.",
+  })
+  @ApiOkResponse({ schema: salesTaskResponse })
   updateTask(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Param("taskId", ParseIntPipe) taskId: number, @Body() dto: UpdateSalesTaskDto) {
     return this.service.updateTask(req.user.id, id, taskId, dto);
   }
@@ -146,7 +167,7 @@ export class SalesLeadController {
   @Delete("leads/:id/tasks/:taskId")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
   @HttpCode(HttpStatus.NO_CONTENT)
-  @ApiOperation({ summary: "Delete a manual task on an owned deal" })
+  @ApiOperation({ summary: "Remove a manual task from the deal; retain its history and request identity" })
   removeTask(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Param("taskId", ParseIntPipe) taskId: number) {
     return this.service.removeTask(req.user.id, id, taskId);
   }
@@ -162,6 +183,11 @@ export class SalesLeadController {
   @Post("leads/:id/callbacks")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
   @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: "Create or replace a callback",
+    description:
+      "requestId is required: retrying the same payload returns its callback without replacing another one. Use a new UUID for a new callback or PATCH for rescheduling.",
+  })
   createCallback(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: CreateLeadCallbackDto) {
     return this.service.createCallback(req.user.id, id, dto);
   }
@@ -175,7 +201,7 @@ export class SalesLeadController {
   @Post("leads/:id/reject")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
   reject(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: RejectLeadDto) {
-    return this.service.reject(req.user.id, id, dto.reason);
+    return this.service.reject(req.user.id, id, dto.reason, dto.closeReasonCode);
   }
 
   @Post("leads/:id/expert-calls")
@@ -192,8 +218,17 @@ export class SalesLeadController {
   }
 
   @Get("leads/:id/activities")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
-  activities(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {
-    return this.service.activities(req.user.id, id);
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "EXPERT")
+  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS, LEAD_PERMISSION.RESPOND_EXPERT_CALL)
+  @ApiOperation({
+    summary: "Read the unified deal timeline",
+    description:
+      "Pinned LeadActivity first, then actual event time descending with a unique ID tie-breaker. Pass nextCursor to load older events without repeats. Newer events appear after refresh; delayed events below the cursor can appear on later pages. A 409 after a pin/contact scope change requires a fresh first page. Wazzup and other protected sources retain their own access rules; unavailable sources are omitted. Only delivered reminders for the current user are shown. No events are persisted by this read.",
+  })
+  @ApiExtraModels(WazzupMessageDto)
+  @ApiConflictResponse({ description: "Pins or contact history access scope changed; reload without cursor" })
+  @ApiOkResponse({ schema: salesTimelineResponse })
+  activities(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Query() query: SalesTimelineQueryDto) {
+    return this.service.activities(req.user.id, id, query);
   }
 }

@@ -1,3 +1,4 @@
+import { SALES_DESIGN_LEAD_SOURCES } from "../../modules/lead/domain/lead.constants";
 import { prismaClient } from "./prisma-client";
 
 const leadSources = [
@@ -6,8 +7,7 @@ const leadSources = [
   { id: 3, code: "office-manual", name: "Office manual entry" },
   { code: "express", name: "express" },
   { code: "whatsapp", name: "WhatsApp" },
-  { code: "phone-call", name: "Звонок" },
-  { code: "school-base", name: "Школьная база" },
+  ...SALES_DESIGN_LEAD_SOURCES,
 ];
 
 export async function seedLeadSources() {

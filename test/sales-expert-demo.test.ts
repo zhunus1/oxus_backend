@@ -117,12 +117,17 @@ test("36 CRM fixtures: read-only preview, relations, visibility, preserved progr
   await prisma.leadSubmission.updateMany({ where: { leadId: first.leadId! }, data: { externalSubmissionId: `${demoBatchKey(startDate)}:S01` } });
   await sales.accept(first.leadId!, manager.id);
   await sales.createCallback(first.leadId!, manager.id, new Date("2026-09-14T08:15:00Z"), "Frontend progress", "NO_ANSWER");
-  const before = await prisma.lead.findUniqueOrThrow({ where: { id: first.leadId! }, include: { callbacks: true, activities: true } });
+  const observedLead = () =>
+    prisma.lead.findUniqueOrThrow({
+      where: { id: first.leadId! },
+      include: { callbacks: { orderBy: { id: "asc" } }, activities: { orderBy: { id: "asc" } } },
+    });
+  const before = await observedLead();
   const countBefore = await prisma.notificationLog.count();
   const rerun = await seedSalesExpertDemo(prisma, { ...options, apply: true }, new Date("2026-09-11T16:00:00Z"));
   assert.equal(rerun.created, 0);
   assert.equal(rerun.preserved, 36);
-  assert.deepEqual(await prisma.lead.findUniqueOrThrow({ where: { id: first.leadId! }, include: { callbacks: true, activities: true } }), before);
+  assert.deepEqual(await observedLead(), before);
   assert.equal(await prisma.notificationLog.count(), countBefore);
   assert.equal(await prisma.studentPackage.count(), 1);
 
@@ -239,5 +244,5 @@ test("36 CRM fixtures: read-only preview, relations, visibility, preserved progr
   assert.equal(nextBatch.startDate, "2026-09-14");
   assert.equal(nextBatch.endDate, "2026-09-16");
   assert.deepEqual([...new Set(nextBatch.entries.map(entry => entry.day))], ["2026-09-14", "2026-09-15", "2026-09-16"]);
-  assert.deepEqual(await prisma.lead.findUniqueOrThrow({ where: { id: first.leadId! }, include: { callbacks: true, activities: true } }), before);
+  assert.deepEqual(await observedLead(), before);
 });

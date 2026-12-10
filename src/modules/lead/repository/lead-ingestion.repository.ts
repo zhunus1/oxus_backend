@@ -28,7 +28,18 @@ type LeadCreationInput = LeadSubmissionInput & {
     | "contactChannel"
     | "familyInterestConfirmed"
     | "inquiryRequest"
+    | "decisionParticipants"
+    | "branchCode"
+    | "cityOverride"
+    | "gradeOverride"
     | "qualification"
+    | "dealName"
+    | "studyAbroadPlan"
+    | "originalSourceText"
+    | "sourceDetails"
+    | "utmTags"
+    | "sourceId"
+    | "targetCountriesOverride"
   >;
 };
 
@@ -74,6 +85,7 @@ export class LeadIngestionRepository {
           salesStage: "UNPROCESSED",
           inquiryType: "INBOUND",
           originSourceId: sourceId,
+          sourceId,
           createdByUserId,
           ...workflow,
           submissions: { create: submissionData(params) },

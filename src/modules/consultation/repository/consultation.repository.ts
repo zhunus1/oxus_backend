@@ -9,6 +9,7 @@ import { UpdateConsultationDto } from "../api/dto/update-consultation.dto";
 import { ConsultationQueryDto } from "../api/dto/consultation-query.dto";
 import { v4 as uuidv4 } from "uuid";
 import { lockExpertBookings } from "src/common/database/expert-booking-lock";
+import { expertCalendarPermits, expertSlotFits } from "src/common/calendar/expert-availability";
 
 // Preserve existing public user fields, excluding credentials from every consultation response.
 const consultationInclude = {
@@ -116,6 +117,9 @@ export class ConsultationRepository {
         endTime = new Date(data.endTime);
       this.assertInterval(startTime, endTime);
       await lockExpertBookings(tx, expert.userId);
+      if (data.status !== ConsultationStatus.CANCELLED && data.status !== ConsultationStatus.DONE) {
+        await this.assertCalendarPermits(tx, expert.userId, startTime, endTime);
+      }
       if (data.status !== ConsultationStatus.CANCELLED && (await this.slotOccupied(tx, expert.userId, data.consultantId, startTime, endTime)))
         throw new ConflictException("This expert slot is already booked");
       return tx.consultation.create(this.createArgs(data));
@@ -174,6 +178,13 @@ export class ConsultationRepository {
       const status = data.status ?? current.status;
       this.assertInterval(startTime, endTime);
       await lockExpertBookings(tx, current.consultant.userId);
+      if (
+        status !== ConsultationStatus.CANCELLED &&
+        status !== ConsultationStatus.DONE &&
+        (+startTime !== +current.startTime || +endTime !== +current.endTime || current.status === ConsultationStatus.CANCELLED)
+      ) {
+        await this.assertCalendarPermits(tx, current.consultant.userId, startTime, endTime);
+      }
       if (status !== ConsultationStatus.CANCELLED && (await this.slotOccupied(tx, current.consultant.userId, current.consultantProfileId, startTime, endTime, id)))
         throw new ConflictException("This expert slot is already booked");
       await tx.meeting.updateMany({
@@ -275,6 +286,7 @@ export class ConsultationRepository {
       studentId?: number;
       expertId?: number;
       expertUserId: number;
+      expertTimezone: string;
     },
   ) {
     return leadTransaction(this.prisma, async tx => {
@@ -282,6 +294,9 @@ export class ConsultationRepository {
       const startTime = new Date(data.startTime),
         endTime = new Date(data.endTime);
       this.assertInterval(startTime, endTime);
+      if (!(await expertSlotFits(tx, data.expertUserId, data.expertTimezone, startTime, endTime))) {
+        throw new BadRequestException("Requested time is outside expert schedule");
+      }
       if (await this.slotOccupied(tx, data.expertUserId, data.consultantId, startTime, endTime)) return null;
 
       const created = await tx.consultation.create(this.createArgs(data));
@@ -301,6 +316,10 @@ export class ConsultationRepository {
   private assertInterval(startTime: Date, endTime: Date) {
     if (!Number.isFinite(startTime.getTime()) || !Number.isFinite(endTime.getTime()) || startTime >= endTime)
       throw new BadRequestException("startTime must be earlier than endTime");
+  }
+
+  private async assertCalendarPermits(tx: Prisma.TransactionClient, expertUserId: number, startTime: Date, endTime: Date) {
+    if (!(await expertCalendarPermits(tx, expertUserId, startTime, endTime))) throw new ConflictException("This interval conflicts with the expert's working calendar");
   }
 
   /** Checks ordinary and CRM bookings while the caller holds the expert transaction lock. */
@@ -399,18 +418,6 @@ export class ConsultationRepository {
             phoneNumber: true,
           },
         },
-      },
-    });
-  }
-
-  async findExpertScheduleByUserIdAndDay(expertUserId: number, dayOfWeek: number) {
-    return this.prisma.expertSchedule.findMany({
-      where: {
-        expertId: expertUserId,
-        dayOfWeek,
-      },
-      orderBy: {
-        startMinute: "asc",
       },
     });
   }

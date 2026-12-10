@@ -10,6 +10,7 @@ import { WazzupModule } from "./wazzup.module";
 import { WazzupAccessService } from "./wazzup-access.service";
 
 jest.mock("src/database/prisma.service", () => ({ PrismaService: class {} }));
+jest.mock("generated/prisma/client", () => ({ Prisma: { TransactionIsolationLevel: { Serializable: "Serializable" } } }));
 
 describe("Wazzup HTTP authorization", () => {
   let app: INestApplication;
@@ -53,6 +54,7 @@ describe("Wazzup HTTP authorization", () => {
     process.env.JWT_SECRET = secret;
     const prisma = {
       user: { findUnique: jest.fn(({ where }: { where: { id: number } }) => Promise.resolve(users.get(where.id) ?? null)) },
+      salesContactRestriction: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
       lead: {
         findFirst: jest.fn(({ where }: { where: { id: number; assignedSalesManagerId?: number; acceptedAt?: unknown } }) =>
           Promise.resolve(

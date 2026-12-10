@@ -1,45 +1,31 @@
-import { BadRequestException, ConflictException, Injectable } from "@nestjs/common";
+import { salesCommercialActor } from "src/modules/lead/domain/sales-commercial-access";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { Prisma } from "generated/prisma/client";
 import { PrismaService } from "src/database/prisma.service";
 import { leadTransaction } from "src/modules/lead/domain/lead-transaction";
-import { LeadRealtimeGateway } from "src/modules/lead/realtime/lead-realtime.gateway";
-import { ConfirmInstallmentDto, ConfirmManualContractDto, RecordContractSignatureDto } from "../api/dto/manual-contract.dto";
-import { confirmManualContract, manualContractRead, ownedContract } from "../domain/manual-contract-confirmation";
+import { liveContractStudent } from "../domain/contract-access";
+import { ConfirmInstallmentDto } from "../api/dto/manual-contract.dto";
+import { manualContractRead } from "../domain/manual-contract-confirmation";
 import { pastPaymentDate } from "../domain/manual-contract";
 import { USER_JOURNEY_EVENT } from "src/modules/user-journey/user-journey.constants";
 
 @Injectable()
 export class ManualContractService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly realtime: LeadRealtimeGateway,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
-  async confirm(id: string, actorId: number, dto: ConfirmManualContractDto, isAdmin = false) {
-    const contract = await leadTransaction(this.prisma, tx => confirmManualContract(tx, id, actorId, dto, isAdmin));
-    await this.changed(id);
-    return contract;
+  obsoleteConfirmation(): never {
+    throw new ForbiddenException("Use the separate authorized signature and payment operations");
   }
 
-  async recordSignature(id: string, actorId: number, dto: RecordContractSignatureDto, isAdmin = false) {
-    const signedAt = pastPaymentDate(dto.signedAt, "signedAt");
-    const result = await leadTransaction(this.prisma, async tx => {
-      const { contract } = await ownedContract(tx, id, actorId, isAdmin);
-      if (contract.manualConfirmedAt || ["SIGNED", "PAID"].includes(contract.status)) throw new ConflictException("Contract is already finalized");
-      if (contract.studentSignedAt?.getTime() === signedAt.getTime()) return contract;
-      await tx.auditLog.create({
-        data: { userId: actorId, action: "CONTRACT_MANUAL_SIGNATURE", entityType: "User", entityId: contract.studentId, details: { contractId: id, signedAt: dto.signedAt } },
-      });
-      return tx.contract.update({ where: { id }, data: { studentSignedAt: signedAt }, ...manualContractRead });
-    });
-    await this.changed(id);
-    return result;
-  }
-
-  async confirmInstallment(id: string, number: number, actorId: number, dto: ConfirmInstallmentDto, isAdmin = false) {
+  async confirmInstallment(id: string, number: number, actorId: number, dto: ConfirmInstallmentDto) {
     const paidAt = pastPaymentDate(dto.paidAt, "paidAt");
     const contract = await leadTransaction(this.prisma, async tx => {
-      const { contract } = await ownedContract(tx, id, actorId, isAdmin);
+      await salesCommercialActor(tx, actorId, "CONFIRM_PAYMENT");
+      const contract = await tx.contract.findFirst({ where: { id, student: liveContractStudent }, ...manualContractRead });
+      if (!contract) throw new NotFoundException("Contract not found");
+      if (await tx.lead.findUnique({ where: { contractId: id }, select: { id: true } })) {
+        throw new ConflictException("Confirm Sales receipts on the deal");
+      }
       if (!contract.manualConfirmedAt) throw new ConflictException("Confirm the contract and first payment first");
       const installment = contract.installments.find(item => item.number === number);
       if (!installment) throw new BadRequestException("Unknown installment number");
@@ -71,13 +57,6 @@ export class ManualContractService {
       const fullyPaid = contract.installments.every(item => item.id === installment.id || item.paidAt);
       return tx.contract.update({ where: { id }, data: fullyPaid ? { status: "PAID", paidAt } : {}, ...manualContractRead });
     });
-    await this.changed(id);
     return contract;
-  }
-
-  private async changed(contractId: string) {
-    const lead = await this.prisma.lead.findUnique({ where: { contractId } });
-    if (lead?.assignedExpertUserId) this.realtime.emitExpertLeadUpdated(lead.assignedExpertUserId, lead.id);
-    if (lead?.assignedSalesManagerId) this.realtime.emitLeadUpdated(lead.assignedSalesManagerId, lead);
   }
 }

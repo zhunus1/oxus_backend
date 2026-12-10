@@ -4,11 +4,14 @@ import { PrismaService } from "src/database/prisma.service";
 import { CreateManualLeadV2Dto, SaveCalculatorAnswersDto } from "../api/dto/sales/sales-v2.dto";
 import { LEAD_ACTIVITY, LEAD_PERMISSION, LEAD_SOURCE, REPEAT_INQUIRY_SCHEMA_VERSION, SALES_MANAGER_ROLE } from "../domain/lead.constants";
 import { normalizePhoneNumber } from "../domain/phone-number";
+import { SalesLeadRepository } from "../repository/sales-lead.repository";
 import { LeadIngestionRepository } from "../repository/lead-ingestion.repository";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 import { CalculatorQuestionnaireService } from "./calculator-questionnaire.service";
 import { readFrontendLeadMetrics } from "../domain/lead-metrics";
 import { assignFirstContactTask } from "../domain/first-contact-task";
+import { recordInitialAssignment } from "../domain/task-sla-notification";
+import { isContactRestricted } from "../domain/sales-contact-restriction";
 import { hasWorkingQualification } from "../domain/sales-stage-transition";
 
 function initialStage(dto: CreateManualLeadV2Dto) {
@@ -42,6 +45,7 @@ export class ManualLeadV2Service {
     private readonly repo: LeadIngestionRepository,
     private readonly calculator: CalculatorQuestionnaireService,
     private readonly realtime: LeadRealtimeGateway,
+    private readonly sales: SalesLeadRepository,
   ) {}
 
   /** Creates a deal or records a repeat inquiry on the existing sale. */
@@ -59,14 +63,17 @@ export class ManualLeadV2Service {
 
     const metrics = readFrontendLeadMetrics(dto);
     const wantsQuestionnaire = dto.answers != null || dto.quizVersion != null || metrics !== undefined;
-    const hasFullContact = dto.name && phoneNumber && email;
+    const hasFullContact = (dto.name || dto.firstName) && phoneNumber && email;
     if (wantsQuestionnaire && (!dto.role || !dto.locale)) throw new BadRequestException("Calculator answers require a role and locale");
     const questionnaire =
       (wantsQuestionnaire || hasFullContact) && dto.role && dto.locale
         ? this.calculator.calculate({ ...dto, role: dto.role, locale: dto.locale, answers: dto.answers ?? [] }, metrics)
         : undefined;
+    const contactName = [dto.firstName, dto.lastName].filter(Boolean).join(" ").trim() || dto.name?.trim();
     const normalized = {
-      displayName: dto.name?.trim() || undefined,
+      displayName: contactName || undefined,
+      firstName: dto.firstName ?? undefined,
+      lastName: dto.lastName ?? undefined,
       phoneNumber,
       email,
       role: dto.role ?? undefined,
@@ -87,6 +94,9 @@ export class ManualLeadV2Service {
       },
     };
     const result = await leadTransaction(this.prisma, async tx => {
+      if (dto.targetCountryIds?.length && (await tx.country.count({ where: { id: { in: dto.targetCountryIds } } })) !== dto.targetCountryIds.length) {
+        throw new BadRequestException("Unknown country IDs");
+      }
       if (stage !== "UNPROCESSED") {
         const canAssign = await tx.user.findFirst({
           where: { id: managerId, deletedAt: null, role: { code: SALES_MANAGER_ROLE, deletedAt: null, permissions: { some: { code: LEAD_PERMISSION.ACCEPT, deletedAt: null } } } },
@@ -133,22 +143,40 @@ export class ManualLeadV2Service {
             serviceCode,
             studentName: dto.studentName ?? (student ? `${student.firstname} ${student.lastname}`.trim() || null : null),
             schoolName: dto.schoolName,
-            inquiryType: isSchoolLead ? "SCHOOL_BASE" : "INBOUND",
+            inquiryType: dto.inquiryType ?? (isSchoolLead ? "SCHOOL_BASE" : "INBOUND"),
             contactChannel: dto.contactChannel,
+            dealName: dto.dealName,
+            cityOverride: dto.city,
+            gradeOverride: dto.grade,
+            targetCountriesOverride: dto.targetCountryIds ?? undefined,
+            studyAbroadPlan: dto.studyAbroadPlan,
+            originalSourceText: dto.originalSourceText,
+            sourceDetails: dto.sourceDetails,
+            utmTags: dto.utmTags,
+            sourceId: source.id,
+            branchCode: dto.branchCode,
             familyInterestConfirmed: dto.familyInterestConfirmed,
             inquiryRequest: dto.request,
+            decisionParticipants: dto.decisionParticipants,
             qualification: dto.qualification,
           },
         },
         tx,
       );
       if (assignedAt) {
-        const task = action
-          ? await tx.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, ...action } })
-          : await assignFirstContactTask(tx, lead.id, managerId, assignedAt);
-        await tx.leadActivity.create({ data: { leadId: lead.id, actorUserId: managerId, type: LEAD_ACTIVITY.ACCEPTED, metadata: { salesStage: stage, taskId: task.id } } });
+        const task = (await isContactRestricted(tx, lead))
+          ? null
+          : action
+            ? await tx.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, contactTask: true, ...action } })
+            : await assignFirstContactTask(tx, lead.id, managerId, assignedAt);
+        const activity = await tx.leadActivity.create({
+          data: { leadId: lead.id, actorUserId: managerId, type: LEAD_ACTIVITY.ACCEPTED, metadata: { salesStage: stage, taskId: task?.id ?? null } },
+          select: { id: true },
+        });
+        await recordInitialAssignment(tx, lead.id, managerId, activity.id, assignedAt);
       }
-      return { lead, created: true as const };
+      const card = assignedAt ? await this.sales.findCreatedDetail(lead.id, managerId, tx) : lead;
+      return { lead: card, created: true as const };
     });
     if (result.lead.assignedSalesManagerId) {
       this.realtime.emitLeadUpdated(result.lead.assignedSalesManagerId, { id: result.lead.id });
@@ -188,7 +216,7 @@ export class ManualLeadV2Service {
 
   private async activeSource(code: string) {
     const source = await this.repo.findSourceByCode(code);
-    if (!source?.isActive) throw new NotFoundException("Manual lead source is not active");
+    if (!source?.isActive) throw new BadRequestException("Manual lead source is not active");
     return source;
   }
 }

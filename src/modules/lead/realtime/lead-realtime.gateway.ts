@@ -6,11 +6,25 @@ import { Namespace, Socket } from "socket.io";
 import { PrismaService } from "src/database/prisma.service";
 import { resolveUserIdFromJwtPayload } from "src/modules/admin/auth/jwt-user-id.util";
 import { validateCorsOrigin } from "src/configs/cors-origin";
-import { SALES_MANAGER_ROLE } from "../domain/lead.constants";
+import { LEAD_PERMISSION, SALES_DIRECTOR_ROLE, SALES_MANAGER_ROLE } from "../domain/lead.constants";
 import type { NotificationLog } from "generated/prisma/client";
-import { notificationPayload } from "../domain/notification-payload";
+import { LEAD_BRIEF_OVERDUE, LEAD_PAYMENT_OVERDUE, LEAD_RESPONSIBLE_ASSIGNED, LEAD_WAZZUP_INBOUND, notificationPayload } from "../domain/notification-payload";
 
 const UNASSIGNED_ROOM = "sales:unassigned";
+const socketAccess = {
+  deletedAt: true,
+  role: {
+    select: { code: true, deletedAt: true, permissions: { where: { deletedAt: null }, select: { code: true } } },
+  },
+} as const;
+
+function canUseCrmSocket(user: { deletedAt: Date | null; role: { code: string; deletedAt: Date | null; permissions: { code: string }[] } }) {
+  if (user.deletedAt || user.role.deletedAt) return false;
+  const permissions = user.role.permissions.map(permission => permission.code);
+  if (user.role.code === SALES_DIRECTOR_ROLE) return permissions.includes(LEAD_PERMISSION.READ_SLA);
+  if (user.role.code === SALES_MANAGER_ROLE) return permissions.includes(LEAD_PERMISSION.READ_UNASSIGNED);
+  return user.role.code === "EXPERT" && permissions.includes(LEAD_PERMISSION.RESPOND_EXPERT_CALL);
+}
 
 /** Authenticates Sales and Expert sockets and emits CRM changes to role-specific user rooms. */
 @WebSocketGateway({
@@ -44,9 +58,9 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
 
       const user = await this.prisma.user.findUnique({
         where: { id: userId },
-        select: { deletedAt: true, role: { select: { code: true } } },
+        select: socketAccess,
       });
-      if (!user || user.deletedAt || ![SALES_MANAGER_ROLE, "EXPERT"].includes(user.role.code)) {
+      if (!user || !canUseCrmSocket(user)) {
         return client.disconnect(true);
       }
 
@@ -58,6 +72,8 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
         await client.join(UNASSIGNED_ROOM);
         if (!client.connected) return;
         await client.join(this.salesManagerRoom(userId));
+      } else if (user.role.code === SALES_DIRECTOR_ROLE) {
+        await client.join(this.directorRoom(userId));
       } else {
         await client.join(this.expertRoom(userId));
       }
@@ -92,12 +108,12 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
       try {
         const users = await this.prisma.user.findMany({
           where: { id: { in: [...new Set(batch.map(s => s.client.data.userId as number))] } },
-          select: { id: true, deletedAt: true, role: { select: { code: true } } },
+          select: { id: true, ...socketAccess },
         });
         const byId = new Map(users.map(user => [user.id, user]));
         for (const session of batch) {
           const user = byId.get(session.client.data.userId);
-          if (!user || user.deletedAt || user.role.code !== session.client.data.roleCode || session.expiresAt <= Date.now()) session.client.disconnect(true);
+          if (!user || !canUseCrmSocket(user) || user.role.code !== session.client.data.roleCode || session.expiresAt <= Date.now()) session.client.disconnect(true);
         }
       } catch {
         this.logger.warn("Could not revalidate CRM sessions; disconnecting affected sockets");
@@ -125,14 +141,15 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
     this.server?.to(UNASSIGNED_ROOM).emit("lead.summary.updated", { reason: "lead.created" });
   }
 
-  emitLeadAccepted(leadId: number, managerId: number, lead: unknown) {
+  emitLeadAccepted(leadId: number, managerId: number, lead: { id: number }) {
     this.server?.to(UNASSIGNED_ROOM).emit("lead.accepted", { leadId, acceptedByUserId: managerId });
-    this.server?.to(this.salesManagerRoom(managerId)).emit("lead.updated", lead);
+    this.server?.to(this.salesManagerRoom(managerId)).emit("lead.updated", { id: lead.id });
     this.server?.to(UNASSIGNED_ROOM).emit("lead.summary.updated", { reason: "lead.accepted" });
   }
 
-  emitLeadUpdated(managerId: number, lead: unknown) {
-    this.server?.to(this.salesManagerRoom(managerId)).emit("lead.updated", lead);
+  emitLeadUpdated(managerId: number, lead: { id: number }) {
+    // The owner can change between a publisher's commit and dispatch. The client reads current details through REST.
+    this.server?.to(this.salesManagerRoom(managerId)).emit("lead.updated", { id: lead.id });
     this.server?.to(this.salesManagerRoom(managerId)).emit("lead.summary.updated", { reason: "lead.updated" });
   }
 
@@ -147,9 +164,9 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
     this.server?.to(this.expertRoom(expertUserId)).emit("expert-lead.summary.updated", { leadId });
   }
 
-  emitExpertCallUpdated(expertUserId: number, managerId: number, call: unknown) {
+  emitExpertCallUpdated(expertUserId: number, managerId: number, call: { id: number; leadId: number }) {
     this.server?.to(this.expertRoom(expertUserId)).emit("expert-call.updated", call);
-    this.server?.to(this.salesManagerRoom(managerId)).emit("expert-call.updated", call);
+    this.server?.to(this.salesManagerRoom(managerId)).emit("expert-call.updated", { id: call.id, leadId: call.leadId });
   }
 
   emitExpertCallRemoved(expertUserId: number, callId: number) {
@@ -158,7 +175,16 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
 
   emitNotification(userId: number, notification: NotificationLog) {
     const payload = notificationPayload(notification);
-    this.server?.to(this.salesManagerRoom(userId)).emit("notification.created", payload);
+    if (notification.type === LEAD_WAZZUP_INBOUND) {
+      this.server?.to([this.salesManagerRoom(userId), this.directorRoom(userId)]).emit("notification.created", payload);
+      return;
+    }
+    if (notification.type === LEAD_BRIEF_OVERDUE || notification.type === LEAD_PAYMENT_OVERDUE) {
+      this.server?.to(this.directorRoom(userId)).emit("notification.created", payload);
+      return;
+    }
+    const salesDetails = notification.leadId === null || notification.type === LEAD_RESPONSIBLE_ASSIGNED;
+    this.server?.to(this.salesManagerRoom(userId)).emit("notification.created", salesDetails ? payload : notificationPayload(notification, false));
     this.server?.to(this.expertRoom(userId)).emit("notification.created", payload);
   }
 
@@ -168,6 +194,10 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
 
   private expertRoom(userId: number) {
     return `expert:user:${userId}`;
+  }
+
+  private directorRoom(userId: number) {
+    return `sales:director:${userId}`;
   }
 
   private extractToken(client: Socket): string | null {

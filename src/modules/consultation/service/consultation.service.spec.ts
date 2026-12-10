@@ -26,7 +26,6 @@ describe("ConsultationService expert meeting lists", () => {
   const findPortraitByUserId = jest.fn();
   const findStudentPackage = jest.fn();
   const findConsultantProfileWithUserById = jest.fn();
-  const findExpertScheduleByUserIdAndDay = jest.fn();
   const findOverlappingConsultation = jest.fn();
   const findOverlappingLeadExpertCall = jest.fn();
   const create = jest.fn();
@@ -40,7 +39,6 @@ describe("ConsultationService expert meeting lists", () => {
     findPortraitByUserId,
     findStudentPackage,
     findConsultantProfileWithUserById,
-    findExpertScheduleByUserIdAndDay,
     findOverlappingConsultation,
     findOverlappingLeadExpertCall,
     create,
@@ -62,7 +60,6 @@ describe("ConsultationService expert meeting lists", () => {
     findPortraitByUserId.mockResolvedValue({ consultantProfileId: 42 });
     findStudentPackage.mockResolvedValue(null);
     findConsultantProfileWithUserById.mockResolvedValue({ id: 42, user: { id: 23, timezone: "UTC" } });
-    findExpertScheduleByUserIdAndDay.mockResolvedValue([{ startMinute: 0, endMinute: 1440 }]);
     findOverlappingConsultation.mockResolvedValue(null);
     findOverlappingLeadExpertCall.mockResolvedValue(null);
     createIfExpertAvailable.mockResolvedValue({ id: 101 });
@@ -119,6 +116,7 @@ describe("ConsultationService expert meeting lists", () => {
         clientId: 7,
         consultantId: 42,
         expertUserId: 23,
+        expertTimezone: "UTC",
         startTime: startTime.toISOString(),
         endTime: endTime.toISOString(),
       }),
@@ -136,7 +134,6 @@ describe("ConsultationService expert meeting lists", () => {
       "A consultation must start and end on the same local day",
     );
 
-    expect(findExpertScheduleByUserIdAndDay).not.toHaveBeenCalled();
     expect(create).not.toHaveBeenCalled();
   });
 });

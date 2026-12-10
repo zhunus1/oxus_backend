@@ -6,7 +6,7 @@ export class OnlineSigningDisabledGuard implements CanActivate {
   canActivate(): never {
     throw new ConflictException({
       code: "MANUAL_SIGNATURE_REQUIRED",
-      message: "Online signing is temporarily disabled. Ask the expert to confirm the signed paper contract and payment.",
+      message: "OTP signing is disabled. Use the approved contract signing procedure.",
     });
   }
 }

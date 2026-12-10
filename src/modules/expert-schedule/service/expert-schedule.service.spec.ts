@@ -20,6 +20,7 @@ describe("ExpertScheduleService availability", () => {
     findByExpertUserId,
     findConsultationsForExpertInRange,
     findLeadCallsForExpertInRange,
+    staffCalendar: jest.fn().mockResolvedValue({ company: new Map(), individual: new Map(), week: null }),
   } as unknown as ExpertScheduleRepository;
   const service = new ExpertScheduleService(repository, {} as PrismaService);
 

@@ -293,7 +293,7 @@ test("Sales documents task list filters, manual creation, completion and deletio
   const update = operation("/sales/leads/{id}/tasks/{taskId}", "patch");
   assert.match(create.requestBody.content["application/json"].schema.$ref, /CreateSalesTaskDto$/);
   assert.match(update.requestBody.content["application/json"].schema.$ref, /UpdateSalesTaskDto$/);
-  assert.deepEqual(doc.components.schemas.CreateSalesTaskDto.required.sort(), ["dueAt", "title"]);
+  assert.deepEqual(doc.components.schemas.CreateSalesTaskDto.required.sort(), ["dueAt", "requestId", "title"]);
   assert.equal(doc.components.schemas.CreateSalesTaskDto.properties.dueAt.format, "date-time");
   assert.equal(doc.components.schemas.UpdateSalesTaskDto.properties.completed.type, "boolean");
   assert.ok(operation("/sales/leads/{id}/tasks/{taskId}", "delete").responses[204]);
@@ -324,7 +324,7 @@ test("Sales documents agreed offers and the director's receipt approval", () => 
 test("Sales documents director handoff and contract activation fields", () => {
   const path = "/sales/leads/{id}/handoff";
   for (const flow of [operation(path), operation(`${path}/approve`, "post")]) assert.ok(flow.security.some((item: object) => Object.hasOwn(item, "bearer")));
-  const contract = schema("/expert/leads/{id}/contract/confirm", "post", "201").properties.contract.properties;
+  const contract = schema("/expert/leads/{id}").properties.contract.properties;
   assert.ok(contract.supportStartedAt.nullable);
   assert.ok(contract.supportApprovedByUserId.nullable);
 });
@@ -356,17 +356,42 @@ test("R05 finance has currency-aware nullable scalars, per-contract currencies a
   assert.ok(earnings.totalPages);
   assert.ok(schema("/contracts").properties.data.items.properties.status);
 });
-test("R05 prepare/signature/confirm/detail document drafts, nullable contract and installment receipts", () => {
-  const prepare = schema("/expert/leads/{id}/contract", "post", "201").properties;
-  assert.equal(prepare.contract.nullable, true);
-  assert.equal(prepare.draft.nullable, true);
-  assert.ok(prepare.draft.properties.signedAt);
-  assert.ok(schema("/expert/leads/{id}").properties.contractDraft);
-  assert.ok(schema("/expert/leads/{id}/contract/signature", "post", "201").properties.draft);
-  const confirmed = schema("/expert/leads/{id}/contract/confirm", "post", "201");
-  assert.equal(confirmed.properties.contract.properties.installments.items.properties.amount.type, "string");
-  assert.ok(schema("/contracts/{id}/confirm-manual", "post", "201").properties.manualConfirmedAt);
-  assert.ok(schema("/contracts/{id}/confirm-manual", "post", "409").properties.code.enum.includes("HISTORICAL_BENEFITS_REVIEW_REQUIRED"));
+test("Sales documents independent signatures, receipt operations, and obsolete mutation responses", () => {
+  const base = "/sales/leads/{id}";
+  for (const party of ["company", "client"]) {
+    const signature = `${base}/contract/${party}-signature`;
+    assert.match(operation(signature, "post").requestBody.content["application/json"].schema.$ref, /SalesContractSignatureDto$/);
+    assert.ok(schema(signature, "post", "201").properties.contractId.nullable);
+  }
+  assert.match(operation(`${base}/payments`, "post").requestBody.content["application/json"].schema.$ref, /RegisterSalesPaymentDto$/);
+  assert.equal(schema(`${base}/payments`).properties.receipts.items.properties.amount.type, "string");
+  assert.ok(schema(`${base}/payments/{receiptId}/confirm`, "post", "200").properties.confirmedById);
+  assert.ok(operation("/expert/leads/{id}/contract/confirm", "post").responses["403"]);
+  assert.ok(operation("/contracts/{id}/confirm-manual", "post").responses["403"]);
+});
+test("Sales refunds document exact amounts and separate company approval from confirmation", () => {
+  const path = "/sales/leads/{id}/refunds";
+  assert.match(operation(path, "post").requestBody.content["application/json"].schema.$ref, /RegisterSalesRefundDto$/);
+  for (const action of ["company-approval", "confirm"]) {
+    assert.ok(schema(`${path}/{refundId}/${action}`, "post", "200").properties.confirmedById.nullable);
+  }
+  assert.equal(schema("/sales/leads/{id}/payments").properties.financial.properties.netPaidAmount.type, "string");
+  assert.equal(schema("/admin/finance/cash-flow").properties.byCurrency.items.properties.refundedAmount.type, "string");
+});
+test("Sales price changes document exact prices and family acceptance", () => {
+  const path = "/sales/leads/{id}/contract/price-changes";
+  assert.equal(doc.components.schemas.RequestContractPriceChangeDto.properties.newPrice.type, "string");
+  assert.equal(schema(path, "post", "201").properties.previousPrice.type, "string");
+  assert.match(operation(`${path}/{requestId}/family-acceptance`, "post").requestBody.content["application/json"].schema.$ref, /AcceptContractPriceChangeDto$/);
+  assert.equal(schema("/sales/leads/{id}/payments").properties.financial.properties.paymentPercent.type, "string");
+});
+test("Sales financial control documents the agreed schedule and the remaining due amount", () => {
+  const result = schema("/sales/leads/{id}/payments").properties;
+  assert.equal(result.financial.properties.schedule.items.properties.amount.type, "string");
+  assert.equal(result.financial.properties.overdueAmount.type, "string");
+  assert.ok(result.reviewRequired.nullable);
+  assert.ok(doc.components.schemas.PrepareLeadContractDto.properties.paymentSchedule);
+  assert.ok(operation("/sales/sla/overdue-payments"));
 });
 test("manual contract writers advertise a maximum of three total payments", () => {
   for (const name of ["CreateContractForStudentDto", "UpdateContractMetaDto", "PrepareLeadContractDto", "ContractSchedulePreviewDto"]) {
@@ -440,4 +465,72 @@ test("R05 modified protected operations declare bearer and all schema references
     assert.equal(limit.schema.maximum, 100);
     assert.equal(limit.schema.default, 20);
   }
+});
+
+test("Wazzup documents both message directions, safe attachments, actual authors and the existing iframe endpoints", () => {
+  for (const path of ["/sales/wazzup/messages", "/sales/leads/{id}/wazzup-messages"]) {
+    const response = schema(path);
+    assert.equal(response.$ref, "#/components/schemas/WazzupMessagePageDto");
+    assert(operation(path).responses["403"]);
+  }
+  const message = doc.components.schemas.WazzupMessageDto;
+  assert.deepEqual(message.properties.direction.enum, ["INBOUND", "OUTBOUND"]);
+  for (const field of ["senderId", "senderName", "sentFromApp", "contentUri", "attachment"]) assert(message.properties[field].nullable);
+  assert.equal(message.properties.occurredAt.format, "date-time");
+  assert.equal(message.properties.channelId.format, "uuid");
+  assert.equal(schema("/integrations/wazzup/iframe", "post", "200").properties.url.format, "uri");
+  assert.equal(schema("/integrations/wazzup/leads/{id}/iframe", "post", "200").properties.url.format, "uri");
+  const webhook = operation("/integrations/wazzup/webhook", "post");
+  assert(webhook.requestBody.content["application/json"].schema.properties.messages);
+  assert(webhook.responses["401"] && webhook.responses["503"]);
+  assert.deepEqual(schema("/integrations/wazzup/webhook", "post").properties.ok.enum, [true]);
+});
+
+test("deal timeline declares cursor pagination and discriminated payloads without changing expert activity schemas", () => {
+  const response = schema("/sales/leads/{id}/activities");
+  assert(response.properties.data.items.oneOf.length >= 8);
+  const types = response.properties.data.items.oneOf.flatMap((v: any) => v.properties.type.enum);
+  for (const type of [
+    "LEAD_COMMENT_CREATED",
+    "LEAD_TASK_CREATED",
+    "LEAD_TASK_COMPLETED",
+    "REMINDER_SENT",
+    "WAZZUP_MESSAGE",
+    "CONTACT_ATTEMPT",
+    "LEAD_SALES_STAGE_CHANGED",
+    "LEAD_RESPONSIBLE_CHANGED",
+  ])
+    assert(types.includes(type));
+  assert(response.properties.meta.properties.nextCursor.nullable);
+  const responsible = response.properties.data.items.oneOf.find((variant: any) => variant.properties.type.enum.includes("LEAD_RESPONSIBLE_CHANGED"));
+  assert(responsible.properties.data.properties.previousManager);
+  assert(responsible.properties.data.properties.manager);
+  const api = operation("/sales/leads/{id}/activities");
+  assert(api.responses["409"]);
+  for (const name of ["limit", "cursor"]) assert(api.parameters.some((p: any) => p.name === name));
+  assert(!api.parameters.some((p: any) => p.name === "page"));
+});
+
+test("Kcell declares safe initiation, redial, authenticated MP3 and form callbacks without provider credentials in timeline output", () => {
+  for (const path of ["/sales/leads/{id}/calls", "/sales/leads/{id}/calls/{callId}/redial"]) {
+    const api = operation(path, "post");
+    assert(api.security.some((s: any) => s.bearer));
+    const response = schema(path, "post", "202");
+    assert(response.properties.requiresVerification);
+    assert(response.properties.callId.nullable);
+  }
+  const audio = operation("/sales/leads/{id}/calls/{callId}/recording");
+  assert.equal(audio.responses["200"].content["audio/mpeg"].schema.format, "binary");
+  assert.equal(audio.parameters.find((p: any) => p.in === "query" && p.name === "download").required, false);
+  assert.equal(audio.parameters.find((p: any) => p.in === "header" && p.name === "Range").required, false);
+  for (const status of [206, 404, 416, 503]) assert(audio.responses[status]);
+  const callback = operation("/integrations/kcell/callback", "post");
+  assert(callback.requestBody.content["application/x-www-form-urlencoded"].schema.properties.crm_token.writeOnly);
+  const phone = schema("/sales/leads/{id}/activities").properties.data.items.oneOf.find((v: any) => v.properties.type.enum.includes("PHONE_CALL"));
+  assert(phone.properties.data.properties.recording);
+  assert(!phone.properties.data.properties.recordingUrl);
+});
+
+test("the public API has no historical Sales classification routes", () => {
+  assert.ok(Object.keys(doc.paths).every(path => !path.includes("/sales/migration-reviews")));
 });

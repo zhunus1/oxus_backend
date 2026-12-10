@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import type { SalesTimelineQueryDto } from "../api/dto/sales/sales-timeline.dto";
 import type { ChangeSalesStageDto } from "../api/dto/sales/change-sales-stage.dto";
 import type { AcceptSalesOfferDto } from "../api/dto/sales/accept-sales-offer.dto";
 import { CreateLeadCallbackDto } from "../api/dto/sales/create-lead-callback.dto";
@@ -11,7 +12,7 @@ import { SalesLeadRepository } from "../repository/sales-lead.repository";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 import { LeadIngestionService } from "./lead-ingestion.service";
 import { LeadNotificationService } from "./lead-notification.service";
-import { SALES_CONTACT_CHANNEL_NAMES } from "../domain/lead.constants";
+import { DEFAULT_TASK_REMINDER_OFFSETS, SALES_CONTACT_CHANNEL_NAMES } from "../domain/lead.constants";
 
 /** Coordinates Sales validation, transactional persistence, and post-commit notifications. */
 @Injectable()
@@ -42,17 +43,31 @@ export class SalesLeadService {
   }
 
   async createTask(managerId: number, leadId: number, dto: CreateSalesTaskDto) {
-    const task = await this.repo.createTask(leadId, managerId, { title: dto.title, dueAt: this.taskDate(dto.dueAt) });
+    const task = await this.repo.createTask(
+      leadId,
+      managerId,
+      {
+        title: dto.title,
+        dueAt: this.taskDate(dto.dueAt),
+        reminderOffsets: [...(dto.reminderOffsets ?? DEFAULT_TASK_REMINDER_OFFSETS)].sort((a, b) => a - b),
+        requestId: dto.requestId,
+      },
+      dto.purpose,
+    );
+    await this.notifications.schedule();
     this.realtime.emitLeadUpdated(managerId, { id: leadId });
     return task;
   }
 
   async updateTask(managerId: number, leadId: number, taskId: number, dto: UpdateSalesTaskDto, expert = false) {
     const { title, completed } = dto;
+    const reminderOffsets = dto.reminderOffsets === undefined ? undefined : [...dto.reminderOffsets].sort((a, b) => a - b);
     const dueAt = dto.dueAt === undefined ? undefined : this.taskDate(dto.dueAt);
-    if (title === undefined && dueAt === undefined && completed === undefined) throw new BadRequestException("Provide title, dueAt or completed");
-    const { task, changed } = await this.repo.updateTask(leadId, managerId, taskId, { title, dueAt, completed }, expert);
+    if (title === undefined && dueAt === undefined && completed === undefined && reminderOffsets === undefined)
+      throw new BadRequestException("Provide title, dueAt, reminderOffsets or completed");
+    const { task, changed } = await this.repo.updateTask(leadId, managerId, taskId, { title, dueAt, completed, reminderOffsets }, expert);
     if (changed) {
+      await this.notifications.schedule();
       if (expert) this.realtime.emitExpertLeadUpdated(managerId, leadId);
       else this.realtime.emitLeadUpdated(managerId, { id: leadId });
     }
@@ -78,7 +93,7 @@ export class SalesLeadService {
     };
   }
 
-  /** Counts visible Sales deals after excluding open migration reviews. */
+  /** Counts visible Sales deals. */
   summary(managerId: number) {
     return this.repo.summary(managerId);
   }
@@ -133,12 +148,9 @@ export class SalesLeadService {
   /** Validates callback timing, persists the transition, then schedules its durable reminder. */
   async createCallback(managerId: number, leadId: number, dto: CreateLeadCallbackDto) {
     await this.requireOwned(managerId, leadId);
-    const scheduledFor = this.parseCallbackTime(dto.scheduledFor);
-    const result = await this.repo.createCallback(leadId, managerId, scheduledFor, dto.comment?.trim(), dto.reason);
-    await this.notifications.schedule();
-    for (const call of result.cancelledExpertCalls) {
-      this.realtime.emitExpertCallRemoved(call.expertUserId, call.id);
-    }
+    const scheduledFor = this.parseCallbackTime(dto.scheduledFor, !dto.requestId);
+    const result = await this.repo.createCallback(leadId, managerId, scheduledFor, dto.comment?.trim(), dto.reason, dto.requestId);
+    if (result.notification) await this.notifications.schedule();
     this.realtime.emitLeadUpdated(managerId, result.lead);
     if (result.lead.assignedExpertUserId) this.realtime.emitExpertLeadUpdated(result.lead.assignedExpertUserId, leadId);
     return { lead: result.lead, callback: result.callback };
@@ -163,11 +175,11 @@ export class SalesLeadService {
   }
 
   /** Requires a rejection reason and notifies participants after closing the lead. */
-  async reject(managerId: number, leadId: number, reason: string) {
+  async reject(managerId: number, leadId: number, reason: string, closeReasonCode?: "NO_ANSWER") {
     await this.requireOwned(managerId, leadId);
     const normalizedReason = reason.trim();
     if (!normalizedReason) throw new BadRequestException("reason must not be empty");
-    const result = await this.repo.reject(leadId, managerId, normalizedReason);
+    const result = await this.repo.reject(leadId, managerId, normalizedReason, closeReasonCode);
     for (const call of result.cancelledExpertCalls) {
       this.realtime.emitExpertCallRemoved(call.expertUserId, call.id);
     }
@@ -176,10 +188,9 @@ export class SalesLeadService {
     return result.lead;
   }
 
-  /** Activity history is available only to the current owner. */
-  async activities(managerId: number, leadId: number) {
-    await this.requireOwned(managerId, leadId);
-    return this.repo.activities(leadId);
+  /** History follows current deal read rights, including authorized commercial directors. */
+  async activities(managerId: number, leadId: number, query: SalesTimelineQueryDto = { limit: 20 }) {
+    return this.repo.timeline(managerId, leadId, query);
   }
 
   /** Returns the enabled source catalogue used by Sales. */
@@ -199,9 +210,9 @@ export class SalesLeadService {
   }
 
   /** Rejects past or invalid callback times and enforces fifteen-minute boundaries. */
-  private parseCallbackTime(value: string): Date {
+  private parseCallbackTime(value: string, requireFuture = true): Date {
     const scheduledFor = new Date(value);
-    if (Number.isNaN(scheduledFor.getTime()) || scheduledFor <= new Date()) {
+    if (Number.isNaN(scheduledFor.getTime()) || (requireFuture && scheduledFor <= new Date())) {
       throw new BadRequestException("scheduledFor must be a valid future date");
     }
     if (scheduledFor.getUTCMinutes() % 15 !== 0 || scheduledFor.getUTCSeconds() !== 0 || scheduledFor.getUTCMilliseconds() !== 0) {

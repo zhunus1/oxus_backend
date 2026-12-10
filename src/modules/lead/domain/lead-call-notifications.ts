@@ -5,10 +5,8 @@ export const LEAD_CALL_REMINDER_MS = 10 * 60 * 1000;
 
 type ScheduledCall = Pick<LeadExpertCall, "id" | "leadId" | "expertUserId" | "startTime" | "endTime" | "updatedAt">;
 
-/** Persists delivery intents in the booking transaction. Only email is enabled for now. */
-export async function scheduleLeadCallNotifications(tx: Prisma.TransactionClient, call: ScheduledCall) {
-  const now = new Date();
-  const data = LEAD_CALL_NOTIFICATION_TYPES.map(type => ({
+export function leadCallEmail(call: ScheduledCall, type: (typeof LEAD_CALL_NOTIFICATION_TYPES)[number], scheduledFor: Date) {
+  return {
     userId: call.expertUserId,
     leadId: call.leadId,
     channel: "EMAIL",
@@ -16,9 +14,17 @@ export async function scheduleLeadCallNotifications(tx: Prisma.TransactionClient
     status: "PENDING",
     content: "",
     deliveryKey: `lead-call-${call.id}-${call.updatedAt.toISOString()}-${type}-EMAIL`,
-    scheduledFor: type === "LEAD_EXPERT_CALL_ASSIGNED" ? now : new Date(Math.max(now.getTime(), call.startTime.getTime() - LEAD_CALL_REMINDER_MS)),
+    scheduledFor,
     metadata: { callId: call.id, startTime: call.startTime.toISOString(), endTime: call.endTime.toISOString() },
-  }));
+  };
+}
+
+/** Persists delivery intents in the booking transaction. Only email is enabled for now. */
+export async function scheduleLeadCallNotifications(tx: Prisma.TransactionClient, call: ScheduledCall) {
+  const now = new Date();
+  const data = LEAD_CALL_NOTIFICATION_TYPES.map(type =>
+    leadCallEmail(call, type, type === "LEAD_EXPERT_CALL_ASSIGNED" ? now : new Date(Math.max(+now, +call.startTime - LEAD_CALL_REMINDER_MS))),
+  );
 
   await tx.notificationLog.updateMany({
     where: {

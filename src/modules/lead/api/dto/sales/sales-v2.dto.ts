@@ -2,10 +2,10 @@ import { IntersectionType, OmitType, ApiProperty, ApiPropertyOptional } from "@n
 import { Type, Transform } from "class-transformer";
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   ArrayUnique,
   IsArray,
   IsBoolean,
-  IsEmail,
   IsEnum,
   IsIn,
   IsInt,
@@ -20,13 +20,15 @@ import {
   MaxLength,
   Min,
   ValidateNested,
+  ValidateIf,
   MinLength,
 } from "class-validator";
-import { LeadContactChannel, LeadMeetingFormat, SalesQualification, SalesStage } from "generated/prisma/enums";
-import { SALES_MANUAL_LEAD_SOURCES } from "../../../domain/lead.constants";
+import { LeadMeetingFormat, SalesStage } from "generated/prisma/enums";
+import { UpdateSalesLeadDto } from "./update-sales-lead.dto";
 import { CreateManualLeadDto } from "./create-manual-lead.dto";
 import { FrontendLeadMetricsDto } from "../frontend-lead-metrics.dto";
 import { CreateLeadExpertCallDto } from "./create-lead-expert-call.dto";
+import { ConsultationDate, ConsultationParticipantDto } from "./consultation-brief.dto";
 
 /** Identifies one calculator answer, including free text when the option allows it. */
 export class CalculatorAnswerDto {
@@ -91,6 +93,7 @@ class InitialSalesActionDto {
 /** Accepts a quick deal with one contact or a manual deal with calculator answers. */
 export class CreateManualLeadV2Dto extends IntersectionType(
   OmitType(CreateManualLeadDto, ["name", "phone", "email", "role", "locale", "answers", "score", "percent", "universities"] as const),
+  OmitType(UpdateSalesLeadDto, ["displayName", "inquiryRequest"] as const),
   FrontendLeadMetricsDto,
 ) {
   @ApiPropertyOptional()
@@ -100,26 +103,6 @@ export class CreateManualLeadV2Dto extends IntersectionType(
   @IsNotEmpty()
   @MaxLength(200)
   name?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @Transform(({ value }) => (typeof value === "string" ? value.trim() : value))
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(50)
-  phone?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @Transform(({ value }) => (typeof value === "string" ? value.trim().toLowerCase() : value))
-  @IsEmail()
-  @MaxLength(320)
-  email?: string;
-
-  @ApiPropertyOptional({ enum: ["parent", "student"] })
-  @IsOptional()
-  @IsIn(["parent", "student"])
-  role?: "parent" | "student";
 
   @ApiPropertyOptional({ enum: ["ru", "kk"] })
   @IsOptional()
@@ -131,45 +114,12 @@ export class CreateManualLeadV2Dto extends IntersectionType(
   @IsEnum(SalesStage)
   salesStage?: SalesStage;
 
-  @ApiPropertyOptional({ enum: SALES_MANUAL_LEAD_SOURCES, description: "Original source. Defaults to school-base for SCHOOL_BASE and office-manual otherwise." })
-  @IsOptional()
-  @IsIn(SALES_MANUAL_LEAD_SOURCES)
-  source?: (typeof SALES_MANUAL_LEAD_SOURCES)[number];
-
-  @ApiPropertyOptional({ enum: LeadContactChannel, description: "Contact channel, independent of the original source." })
-  @IsOptional()
-  @IsEnum(LeadContactChannel)
-  contactChannel?: LeadContactChannel;
-
   @ApiPropertyOptional({ description: "ID of an existing student account" })
   @IsOptional()
   @IsInt()
   @Min(1)
   @Max(2_147_483_647)
   studentId?: number;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @Transform(({ value }) => (typeof value === "string" ? value.trim() : value))
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(200)
-  studentName?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @Transform(({ value }) => (typeof value === "string" ? value.trim() : value))
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(300)
-  schoolName?: string;
-
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsInt()
-  @Min(1900)
-  @Max(9999)
-  admissionYear?: number;
 
   @ApiPropertyOptional({ example: "ADMISSION" })
   @IsOptional()
@@ -180,21 +130,11 @@ export class CreateManualLeadV2Dto extends IntersectionType(
 
   @ApiPropertyOptional()
   @IsOptional()
-  @IsBoolean()
-  familyInterestConfirmed?: boolean;
-
-  @ApiPropertyOptional()
-  @IsOptional()
   @Transform(({ value }) => (typeof value === "string" ? value.trim() : value))
   @IsString()
   @IsNotEmpty()
   @MaxLength(2000)
   request?: string;
-
-  @ApiPropertyOptional({ enum: SalesQualification })
-  @IsOptional()
-  @IsEnum(SalesQualification)
-  qualification?: SalesQualification;
 
   @ApiPropertyOptional({ type: InitialSalesActionDto })
   @IsOptional()
@@ -222,6 +162,13 @@ export class PreviewLeadMeetingDto extends CreateLeadExpertCallDto {
   @IsOptional()
   @IsIn(["almaty", "shymkent"])
   officeCode?: string;
+
+  @ApiPropertyOptional({ description: "Previous consultation explicitly recorded as rescheduled" })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2_147_483_647)
+  replacesCallId?: number;
 }
 
 /** References the preview whose booking will be revalidated and saved. */
@@ -323,6 +270,13 @@ export class ExpertQuestionnaireDto {
 
 /** Records a consultation outcome that returns the lead to Sales follow-up. */
 export class ExpertFollowUpDto {
+  @ApiPropertyOptional({ description: "Consultation being recorded. Include it to make retries safe even after a new booking." })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2_147_483_647)
+  callId?: number;
+
   @ApiProperty({ enum: ["FOLLOW_UP", "NO_SHOW", "RESCHEDULED"] })
   @IsIn(["FOLLOW_UP", "NO_SHOW", "RESCHEDULED"])
   reason: "FOLLOW_UP" | "NO_SHOW" | "RESCHEDULED";
@@ -332,11 +286,25 @@ export class ExpertFollowUpDto {
   @MaxLength(2000)
   comment?: string;
 
-  @ApiPropertyOptional({ type: String, format: "date-time", description: "Agreed time of the manager's next action after a held consultation" })
+  @ApiPropertyOptional({ type: String, format: "date-time", description: "Agreed time of the manager's next action after a held or rescheduled consultation" })
   @IsOptional()
   @IsISO8601({ strict: true, strictSeparator: true })
   @Matches(/(?:Z|[+-]\d{2}:\d{2})$/)
   nextActionAt?: string;
+
+  @ApiPropertyOptional({ type: [ConsultationParticipantDto], description: "Actual attendees. Required when confirming a consultation booked with planned participants." })
+  @ValidateIf((_, value) => value !== undefined)
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ConsultationParticipantDto)
+  actualParticipants?: ConsultationParticipantDto[];
+
+  @ApiPropertyOptional({ format: "date-time", description: "Actual end time. Required for a held consultation booked with planned participants." })
+  @ValidateIf((_, value) => value !== undefined)
+  @ConsultationDate()
+  heldAt?: string;
 }
 
 /** Validates the activation token and the student-selected password. */

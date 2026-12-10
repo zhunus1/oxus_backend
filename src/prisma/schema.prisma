@@ -190,6 +190,13 @@ enum SalesQualification {
   NOT_QUALIFIED
 }
 
+enum LeadStudyAbroadPlan {
+  PREPARING
+  NEEDS_GUIDANCE
+  CONSIDERING
+  NOT_PLANNING
+}
+
 enum LeadMeetingFormat {
   ONLINE
   OFFICE
@@ -268,6 +275,7 @@ model User {
   contactedLeads        Lead[]                  @relation("LeadContactedBy")
   assignedSalesLeads    Lead[]                  @relation("LeadAssignedSalesManager")
   assignedExpertLeads   Lead[]                  @relation("LeadAssignedExpert")
+  contractPreparationLeads Lead[]               @relation("LeadContractPreparer")
   leadInvitations       LeadMeetingInvitation[] @relation("LeadInvitationManager")
   leadStudentInvitation LeadStudentInvitation?
   createdSalesLeads     Lead[]                  @relation("LeadCreatedBy")
@@ -277,13 +285,28 @@ model User {
   leadActivities        LeadActivity[]          @relation("LeadActivityActor")
   leadTasks             LeadTask[]
   salesWorkdayOverrides SalesWorkdayOverride[]
-  salesMigrationAssignments SalesMigrationReview[] @relation("SalesMigrationReviewer")
-  salesMigrationResolutions SalesMigrationReview[] @relation("SalesMigrationResolver")
+  staffWorkWeek StaffWorkWeek?
+  expertWorkdayOverrides ExpertWorkdayOverride[]
   salesStudentLeads     Lead[]                  @relation("SalesLeadStudent")
   studentContracts      Contract[]              @relation("StudentContracts")
   signedContracts       Contract[]              @relation("ContractSignedBy")
   approvedSupportContracts Contract[]          @relation("ContractSupportApprover")
+  supportHandoffsAsExpert LeadSupportHandoff[]  @relation("SupportHandoffExpert")
+  submittedSupportHandoffs LeadSupportHandoff[] @relation("SupportHandoffSubmitter")
+  schoolLeadImports     SchoolLeadImportBatch[]
+  receivedSchoolLeadAssignments SchoolLeadAssignment[] @relation("SchoolLeadAssignmentManager")
+  issuedSchoolLeadAssignments   SchoolLeadAssignment[] @relation("SchoolLeadAssignmentDirector")
   confirmedInstallments ContractInstallment[]
+  leadContractSignatures LeadContractSignature[]
+  registeredLeadReceipts LeadPaymentReceipt[] @relation("LeadReceiptRegistrar")
+  confirmedLeadReceipts LeadPaymentReceipt[] @relation("LeadReceiptConfirmer")
+  registeredLeadRefunds LeadPaymentRefund[] @relation("LeadRefundRegistrar")
+  approvedLeadRefunds LeadPaymentRefund[] @relation("LeadRefundCompanyApprover")
+  confirmedLeadRefunds LeadPaymentRefund[] @relation("LeadRefundConfirmer")
+  requestedContractPriceChanges LeadContractPriceChange[] @relation("ContractPriceChangeRequester")
+  companyApprovedContractPriceChanges LeadContractPriceChange[] @relation("ContractPriceChangeCompanyApprover")
+  approvedContractPriceChanges LeadContractPriceChange[] @relation("ContractPriceChangeApprover")
+  appliedContractPriceChanges LeadContractPriceChange[] @relation("ContractPriceChangeApplier")
   journeyEvents         UserJourneyEvent[]
 
   expertTasks  Task[]        @relation("ExpertTasks")
@@ -896,6 +919,7 @@ model NotificationLog {
 
   leadId   Int?
   lead     Lead?     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  taskId   Int?
   metadata Json?
   readAt   DateTime?
 
@@ -908,6 +932,7 @@ model NotificationLog {
 
   @@index([userId, channel, readAt, createdAt])
   @@index([status, scheduledFor])
+  @@index([taskId, status])
 }
 
 // ==========================================
@@ -1098,11 +1123,12 @@ model Contract {
   id             String @id @default(uuid())
   contractNumber String @unique
   lead           Lead?
+  supportHandoff LeadSupportHandoff?
 
   studentId Int
   student   User @relation("StudentContracts", fields: [studentId], references: [id])
 
-  // Expert/admin who signs on behalf of Oxus
+  // Company signer, or the original signer on historical contracts.
   signedByUserId Int?
   signedByUser   User? @relation("ContractSignedBy", fields: [signedByUserId], references: [id])
 
@@ -1158,14 +1184,48 @@ model LeadSource {
   name     String
   isActive Boolean @default(true)
 
+  currentLeads Lead[] @relation("LeadCurrentSource")
   originLeads Lead[]           @relation("LeadOriginSource")
   submissions LeadSubmission[]
+  schoolLeadImports SchoolLeadImportBatch[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now()) @updatedAt
 }
 
+enum WazzupMessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+model WazzupInboundMessage {
+  messageId   String   @id @db.Uuid
+  channelId   String   @db.Uuid
+  phoneNumber String
+  occurredAt  DateTime
+  type        String
+  text        String?
+  contentUri  String?
+  direction   WazzupMessageDirection @default(INBOUND)
+  senderId    String?
+  senderName  String?
+  sentFromApp Boolean?
+  receivedAt  DateTime @default(now())
+
+  @@index([phoneNumber, occurredAt, messageId])
+  @@index([occurredAt, messageId])
+}
+
 model Lead {
+  phoneCalls SalesPhoneCall[]
+  dealName           String?
+  studyAbroadPlan    LeadStudyAbroadPlan?
+  originalSourceText String?
+  sourceDetails      String?
+  utmTags            String?
+  sourceId           Int?
+  source             LeadSource? @relation("LeadCurrentSource", fields: [sourceId], references: [id], onDelete: SetNull)
+
   id                Int     @id @default(autoincrement())
   displayName       String?
   phoneNumber       String? @map("phone_number")
@@ -1187,6 +1247,7 @@ model Lead {
   contactChannel          LeadContactChannel?
   familyInterestConfirmed Boolean?
   inquiryRequest          String?
+  decisionParticipants    String?
   qualification           SalesQualification?
   cityOverride            String?
   gradeOverride           String?
@@ -1208,6 +1269,12 @@ model Lead {
   contractId           String?                 @unique
   contract             Contract?               @relation(fields: [contractId], references: [id])
   contractDraft        LeadContractDraft?
+  paymentReceipts      LeadPaymentReceipt[]
+  paymentRefunds       LeadPaymentRefund[]
+  contractPriceChanges LeadContractPriceChange[]
+  supportHandoff       LeadSupportHandoff?
+  contractPreparerId   Int?
+  contractPreparer     User?                   @relation("LeadContractPreparer", fields: [contractPreparerId], references: [id], onDelete: SetNull)
   convertedAt          DateTime?
   meetingInvitations   LeadMeetingInvitation[]
 
@@ -1219,11 +1286,16 @@ model Lead {
 
   submissions      LeadSubmission[]
   callbacks        LeadCallback[]
+  contactAttempts  LeadContactAttempt[]
+  pauses           SalesLeadPause[] @relation("LeadPauseHistory")
+  activePauseId    String?          @unique @db.Uuid
+  activePause      SalesLeadPause? @relation("LeadActivePause", fields: [activePauseId], references: [id], onDelete: SetNull)
   expertCalls      LeadExpertCall[]
   activities       LeadActivity[]
   tasks            LeadTask[]
   notificationLogs NotificationLog[]
-  migrationReview  SalesMigrationReview?
+  schoolImportRows SchoolLeadImportRow[]
+  schoolAssignment SchoolLeadAssignment?
 
   // Legacy contact-form fields. The legacy DTO keeps these required for the old API.
   firstName         String?
@@ -1246,28 +1318,80 @@ model Lead {
   @@index([originSourceId, createdAt])
   @@index([assignedExpertUserId, status, createdAt])
   @@index([assignedExpertUserId, statusChangedAt, id])
+  @@index([contractPreparerId, id])
   @@unique([studentId, admissionYear, serviceCode])
 }
 
-model SalesMigrationReview {
-  leadId         Int       @id
-  lead           Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
-  originalStatus LeadStatus
-  reason         String
-  createdAt      DateTime  @default(now())
-  assignedToId   Int?
-  assignedTo     User?     @relation("SalesMigrationReviewer", fields: [assignedToId], references: [id], onDelete: SetNull)
-  resolvedAt     DateTime?
-  resolvedById   Int?
-  resolvedBy     User?     @relation("SalesMigrationResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
-  resolvedStage  SalesStage?
-  resolutionNote String?
+enum SchoolLeadImportOutcome {
+  CREATED
+  LINKED
+  REVIEW_REQUIRED
+}
 
-  @@index([resolvedAt, leadId])
-  @@index([assignedToId, resolvedAt, leadId], map: "SalesMigrationReview_reviewer_status_idx")
+model SchoolLeadImportBatch {
+  id              String                @id @default(uuid())
+  sourceId        Int
+  source          LeadSource            @relation(fields: [sourceId], references: [id])
+  schoolCode      String
+  schoolName      String
+  externalBatchId String
+  inputHash       String
+  createdById     Int?
+  createdBy       User?                 @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdCount    Int                   @default(0)
+  linkedCount     Int                   @default(0)
+  reviewCount     Int                   @default(0)
+  createdAt       DateTime              @default(now())
+  rows            SchoolLeadImportRow[]
+
+  @@unique([sourceId, schoolCode, externalBatchId])
+  @@index([createdAt, id])
+}
+
+model SchoolLeadImportRow {
+  batchId           String                  @db.Text
+  batch             SchoolLeadImportBatch   @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  externalRowId     String
+  lineNumber        Int
+  externalStudentId String?
+  admissionYear     Int?
+  serviceCode       String?
+  data              Json
+  leadId            Int?
+  lead              Lead?                   @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  outcome           SchoolLeadImportOutcome
+  reason            String?
+  resolution        Json?
+  assignment        SchoolLeadAssignment?
+
+  @@id([batchId, externalRowId])
+  @@index([externalRowId])
+  @@index([externalStudentId, admissionYear, serviceCode], map: "SchoolLeadImportRow_student_period_idx")
+  @@index([leadId])
+  @@index([outcome, batchId, lineNumber], map: "SchoolLeadImportRow_review_queue_idx")
+}
+
+model SchoolLeadAssignment {
+  leadId            Int                 @id
+  lead              Lead                @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  batchId           String
+  externalRowId     String
+  sourceRow         SchoolLeadImportRow @relation(fields: [batchId, externalRowId], references: [batchId, externalRowId], onDelete: Restrict)
+  managerId         Int?
+  manager           User?               @relation("SchoolLeadAssignmentManager", fields: [managerId], references: [id], onDelete: SetNull)
+  assignedById      Int?
+  assignedBy        User?               @relation("SchoolLeadAssignmentDirector", fields: [assignedById], references: [id], onDelete: SetNull)
+  taskId            Int?                @unique
+  task              LeadTask?           @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  assignedAt        DateTime
+  firstContactDueAt DateTime
+
+  @@unique([batchId, externalRowId])
 }
 
 model LeadTask {
+  requestId       String? @db.Uuid
+  reminderOffsets Int[]   @default([])
   id            Int       @id @default(autoincrement())
   leadId        Int
   lead          Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
@@ -1275,17 +1399,82 @@ model LeadTask {
   assignee      User?     @relation(fields: [assigneeId], references: [id], onDelete: SetNull)
   title         String
   automationKey String?
+  contactTask   Boolean   @default(false)
   expertCallId  Int?
   expertCall    LeadExpertCall? @relation(fields: [expertCallId], references: [id], onDelete: SetNull)
+  schoolAssignment SchoolLeadAssignment?
   dueAt         DateTime
   completedAt   DateTime?
   cancelledAt   DateTime?
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
+  @@unique([leadId, requestId])
   @@unique([leadId, automationKey])
   @@index([assigneeId, dueAt])
   @@index([expertCallId, cancelledAt])
+  @@index([dueAt, id])
+  @@index([leadId, dueAt], map: "LeadTask_reports_lead_date_idx")
+}
+
+enum LeadContactOutcome {
+  NO_ANSWER
+  MESSAGE_SENT
+  MESSAGE_CHANNEL_UNAVAILABLE
+  CONTACTED
+  CALL_BACK_REQUESTED
+  WRONG_NUMBER
+  PARENT_NUMBER_MISSING
+  REFUSED
+}
+
+enum LeadContactDirection {
+  OUTBOUND
+  INBOUND
+}
+
+model LeadContactAttempt {
+  phoneCall SalesPhoneCall?
+  id           Int                  @id @default(autoincrement())
+  leadId       Int
+  lead         Lead                 @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  requestId    String               @db.Uuid
+  actorUserId  Int
+  occurredAt   DateTime
+  channel      LeadContactChannel?
+  outcome      LeadContactOutcome
+  direction    LeadContactDirection @default(OUTBOUND)
+  note         String?
+  nextActionAt DateTime?
+  createdAt    DateTime             @default(now())
+
+  @@unique([leadId, requestId])
+  @@index([leadId, occurredAt, id])
+}
+
+model SalesContactRestriction {
+  contactKey  String   @id
+  originLeadId Int
+  createdById Int
+  reason      String
+  createdAt   DateTime @default(now())
+}
+
+model SalesLeadPause {
+  id              String   @id @db.Uuid
+  leadId          Int
+  lead            Lead     @relation("LeadPauseHistory", fields: [leadId], references: [id], onDelete: Cascade)
+  activeFor       Lead?    @relation("LeadActivePause")
+  startedById     Int
+  startedAt       DateTime @default(now())
+  returnAt        DateTime
+  reason          String
+  cancelCallId    Int?
+  endedAt         DateTime?
+  endedById       Int?
+  resumeRequestId String?  @db.Uuid
+
+  @@index([leadId, startedAt])
 }
 
 /// Local calendar date in Asia/Almaty. An override takes precedence over the default Sales shift.
@@ -1298,18 +1487,204 @@ model SalesWorkdayOverride {
   endMinute        Int      @default(1140)
   breakStartMinute Int?     @default(780)
   breakEndMinute   Int?     @default(840)
+  reason           String?
+  active           Boolean  @default(true)
 
   @@id([managerId, date])
 }
 
+model StaffWorkWeek {
+  userId Int @id
+  user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  shifts Json
+}
+
+model ExpertWorkdayOverride {
+  expertId         Int
+  expert           User     @relation(fields: [expertId], references: [id], onDelete: Cascade)
+  date             DateTime @db.Date
+  isWorking        Boolean
+  startMinute      Int
+  endMinute        Int
+  breakStartMinute Int?
+  breakEndMinute   Int?
+  reason           String
+  active           Boolean  @default(true)
+
+  @@id([expertId, date])
+}
+
+model CompanyWorkdayOverride {
+  date             DateTime @id @db.Date
+  isWorking        Boolean
+  startMinute      Int
+  endMinute        Int
+  breakStartMinute Int?
+  breakEndMinute   Int?
+  reason           String
+  active           Boolean  @default(true)
+}
+
+model LeadSupportHandoff {
+  leadId        Int      @id
+  lead          Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  contractId    String   @unique
+  contract      Contract @relation(fields: [contractId], references: [id], onDelete: Restrict)
+  expertUserId  Int?
+  expert        User?    @relation("SupportHandoffExpert", fields: [expertUserId], references: [id], onDelete: SetNull)
+  submittedById Int?
+  submittedBy   User?    @relation("SupportHandoffSubmitter", fields: [submittedById], references: [id], onDelete: SetNull)
+  revision      Int      @default(1)
+  materials     String
+  nextSteps     String
+  submittedAt   DateTime
+  approvedAt    DateTime?
+  acceptedAt    DateTime?
+  missingReason String?
+  changesRequestedAt DateTime?
+}
+
 // Validated identity and terms before an account exists. Original submissions stay intact.
 model LeadContractDraft {
-  leadId    Int       @id
-  lead      Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade)
-  data      Json
-  signedAt  DateTime?
-  createdAt DateTime  @default(now())
-  updatedAt DateTime  @updatedAt
+  leadId         Int                @id
+  lead           Lead               @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  data           Json
+  signedAt       DateTime?
+  reviewRequired Boolean            @default(false)
+  revision       Int                @default(1)
+  reviewFileId   String?            @unique
+  reviewFile     LeadContractFile?  @relation("CurrentLeadContractFile", fields: [reviewFileId], references: [id], onDelete: SetNull)
+  files          LeadContractFile[] @relation("LeadContractFiles")
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+}
+
+enum LeadContractFileStatus {
+  UPLOADING
+  ABORTED
+  SUBMITTED
+  APPROVED
+  RETURNED
+}
+
+model LeadContractFile {
+  id            String                 @id @default(uuid())
+  leadId        Int
+  draft         LeadContractDraft      @relation("LeadContractFiles", fields: [leadId], references: [leadId], onDelete: Cascade)
+  currentFor    LeadContractDraft?     @relation("CurrentLeadContractFile")
+  draftRevision Int
+  fileKey       String                 @unique
+  sizeBytes     Int
+  status        LeadContractFileStatus @default(UPLOADING)
+  submittedAt   DateTime?
+  reviewedAt    DateTime?
+  reviewReason  String?
+  createdAt     DateTime               @default(now())
+  signatures    LeadContractSignature[]
+
+  @@index([leadId, createdAt])
+}
+
+enum LeadContractSigningParty {
+  COMPANY
+  CLIENT
+}
+
+enum LeadContractSigningMethod {
+  IN_OFFICE
+  APPROVED_REMOTE
+}
+
+model LeadContractSignature {
+  fileId     String
+  file       LeadContractFile @relation(fields: [fileId], references: [id], onDelete: Restrict)
+  party      LeadContractSigningParty
+  actorId    Int
+  actor      User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  method     LeadContractSigningMethod
+  evidenceReference String
+  signedAt   DateTime
+  recordedAt DateTime @default(now())
+
+  @@id([fileId, party])
+}
+
+model LeadPaymentReceipt {
+  id             String   @id @default(uuid())
+  leadId         Int
+  lead           Lead     @relation(fields: [leadId], references: [id], onDelete: Restrict)
+  reference      String   @unique
+  amount         Decimal  @db.Decimal(12, 2)
+  currency       String
+  paidAt         DateTime
+  registeredAt   DateTime @default(now())
+  registeredById Int
+  registeredBy   User     @relation("LeadReceiptRegistrar", fields: [registeredById], references: [id], onDelete: Restrict)
+  confirmedAt    DateTime?
+  confirmedById  Int?
+  confirmedBy    User?    @relation("LeadReceiptConfirmer", fields: [confirmedById], references: [id], onDelete: Restrict)
+  refunds        LeadPaymentRefund[]
+
+  @@index([leadId, paidAt])
+}
+
+model LeadPaymentRefund {
+  id                    String   @id @default(uuid())
+  leadId                Int
+  lead                  Lead     @relation(fields: [leadId], references: [id], onDelete: Restrict)
+  receiptId             String?
+  receipt               LeadPaymentReceipt? @relation(fields: [receiptId], references: [id], onDelete: Restrict)
+  installmentId         String?
+  installment           ContractInstallment? @relation(fields: [installmentId], references: [id], onDelete: Restrict)
+  reference             String   @unique
+  amount                Decimal  @db.Decimal(12, 2)
+  currency              String
+  reason                String
+  evidenceReference     String
+  refundedAt            DateTime
+  registeredAt          DateTime @default(now())
+  registeredById        Int
+  registeredBy          User     @relation("LeadRefundRegistrar", fields: [registeredById], references: [id], onDelete: Restrict)
+  companyApprovedAt     DateTime?
+  companyApprovedById   Int?
+  companyApprovedBy     User?    @relation("LeadRefundCompanyApprover", fields: [companyApprovedById], references: [id], onDelete: Restrict)
+  confirmedAt           DateTime?
+  confirmedById         Int?
+  confirmedBy           User?    @relation("LeadRefundConfirmer", fields: [confirmedById], references: [id], onDelete: Restrict)
+
+  @@index([leadId, refundedAt])
+  @@index([receiptId, confirmedAt])
+  @@index([installmentId, confirmedAt])
+}
+
+model LeadContractPriceChange {
+  id                  String   @id
+  leadId              Int
+  lead                Lead     @relation(fields: [leadId], references: [id], onDelete: Restrict)
+  offerActivityId     Int
+  offerActivity       LeadActivity @relation(fields: [offerActivityId], references: [id], onDelete: Restrict)
+  priorRevision       Int
+  appliedRevision     Int?
+  previousPrice       Decimal  @db.Decimal(12, 2)
+  newPrice            Decimal  @db.Decimal(12, 2)
+  currency            String
+  reason              String
+  requestedAt         DateTime @default(now())
+  requestedById       Int
+  requestedBy         User     @relation("ContractPriceChangeRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  companyApprovedAt   DateTime?
+  companyApprovedById Int?
+  companyApprovedBy   User?    @relation("ContractPriceChangeCompanyApprover", fields: [companyApprovedById], references: [id], onDelete: Restrict)
+  approvedAt          DateTime?
+  approvedById        Int?
+  approvedBy          User?    @relation("ContractPriceChangeApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  familyAgreement     String?
+  appliedAt           DateTime?
+  appliedById         Int?
+  appliedBy           User?    @relation("ContractPriceChangeApplier", fields: [appliedById], references: [id], onDelete: Restrict)
+
+  @@unique([leadId, appliedRevision])
+  @@index([leadId, requestedAt])
 }
 
 model ContractInstallment {
@@ -1323,6 +1698,7 @@ model ContractInstallment {
   confirmedAt       DateTime?
   confirmedByUserId Int?
   confirmedByUser   User?     @relation(fields: [confirmedByUserId], references: [id], onDelete: SetNull)
+  refunds           LeadPaymentRefund[]
 
   @@unique([contractId, number])
   @@index([paidAt, dueDate])
@@ -1354,6 +1730,7 @@ model LeadSubmission {
 }
 
 model LeadCallback {
+  requestId String? @db.Uuid
   id Int @id @default(autoincrement())
 
   leadId Int
@@ -1372,6 +1749,7 @@ model LeadCallback {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @default(now()) @updatedAt
 
+  @@unique([leadId, requestId])
   @@index([salesManagerId, status, scheduledFor])
   @@index([leadId, createdAt])
 }
@@ -1402,6 +1780,17 @@ model LeadExpertCall {
   invitationId  String?                @unique
   invitation    LeadMeetingInvitation? @relation(fields: [invitationId], references: [id])
   scheduleVersion Int @default(1)
+  replacesCallId  Int? @unique
+  replacesCall    LeadExpertCall? @relation("ConsultationReschedule", fields: [replacesCallId], references: [id], onDelete: SetNull)
+  replacementCall LeadExpertCall? @relation("ConsultationReschedule")
+  plannedParticipants Json?
+  actualParticipants Json?
+  bookingDecisionParticipants String?
+  bookedByManagerId Int?
+  isRepeat Boolean?
+  repeatPurpose String?
+  heldAt DateTime?
+  briefs LeadConsultationBrief[]
   tasks LeadTask[]
 
   status          LeadExpertCallStatus @default(REQUESTED)
@@ -1417,6 +1806,19 @@ model LeadExpertCall {
   @@index([expertUserId, status, startTime])
   @@index([salesManagerId, status, startTime])
   @@index([leadId, createdAt])
+}
+
+model LeadConsultationBrief {
+  callId        Int
+  call          LeadExpertCall @relation(fields: [callId], references: [id], onDelete: Cascade)
+  revision      Int
+  requestId     String @db.Uuid
+  submittedById Int
+  submittedAt   DateTime @default(now())
+  content       Json
+
+  @@id([callId, revision])
+  @@unique([callId, requestId])
 }
 
 // A preview allocates a stable invitation, without reserving the expert's time.
@@ -1451,6 +1853,8 @@ model LeadStudentInvitation {
 }
 
 model LeadActivity {
+  requestId String? @db.Uuid
+  pinnedAt  DateTime?
   id Int @id @default(autoincrement())
 
   leadId Int
@@ -1463,9 +1867,13 @@ model LeadActivity {
   metadata Json?
 
   createdAt DateTime @default(now())
+  contractPriceChanges LeadContractPriceChange[]
 
+  @@unique([leadId, requestId])
   @@index([leadId, createdAt])
   @@index([actorUserId, createdAt])
+  @@index([leadId, type, createdAt, id], map: "LeadActivity_reports_lead_type_date_idx")
+  @@index([type, createdAt], map: "LeadActivity_reports_type_date_idx")
 }
 
 enum TaskType {
@@ -1590,4 +1998,32 @@ model CollabMeetingTodo {
   createdAt       DateTime      @default(now())
 
   @@index([collabMeetingId])
+}
+
+// Provider lifecycle and ambiguous contact history cannot be represented by a completed manual attempt.
+model SalesPhoneCall {
+  id Int @id @default(autoincrement())
+  providerCallId String @unique
+  leadId Int?
+  lead Lead? @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  contactAttemptId Int? @unique
+  contactAttempt LeadContactAttempt? @relation(fields: [contactAttemptId], references: [id], onDelete: SetNull)
+  phoneNumber String
+  direction LeadContactDirection
+  pbxUser String?
+  extension String?
+  employeeId Int?
+  employeeName String?
+  startedAt DateTime?
+  lastEvent String?
+  result String?
+  durationSeconds Int?
+  totalDurationSeconds Int?
+  waitSeconds Int?
+  recordingUrl String?
+  finalSource String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([leadId, startedAt, id])
+  @@index([phoneNumber, startedAt, id])
 }

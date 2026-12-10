@@ -13,6 +13,16 @@ describe("leadTransaction", () => {
     expect($transaction).toHaveBeenCalledTimes(2);
   });
 
+  it("retries a serialization failure reported by the PostgreSQL adapter at COMMIT", async () => {
+    const error = Object.assign(new Error("TransactionWriteConflict"), {
+      name: "DriverAdapterError",
+      cause: { kind: "TransactionWriteConflict", originalCode: "40001" },
+    });
+    const $transaction = jest.fn().mockRejectedValueOnce(error).mockResolvedValue("committed");
+    await expect(leadTransaction({ $transaction } as unknown as PrismaService, jest.fn())).resolves.toBe("committed");
+    expect($transaction).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["P2034", "P2002"])("retries a rolled-back %s conflict and returns the committed result", async code => {
     const tx = {};
     const operation = jest.fn().mockRejectedValueOnce({ code }).mockResolvedValue("committed");
@@ -32,6 +42,7 @@ describe("leadTransaction", () => {
     new Error("Connection failed"),
     new ConflictException("Contract already exists"),
     { code: "P2010", meta: { driverAdapterError: { cause: { originalCode: "23503" } } } },
+    { name: "DriverAdapterError", cause: { kind: "ForeignKeyConstraintViolation", originalCode: "23503" } },
     null,
   ])("preserves non-retryable errors without rerunning the operation", async error => {
     const $transaction = jest.fn().mockRejectedValue(error);

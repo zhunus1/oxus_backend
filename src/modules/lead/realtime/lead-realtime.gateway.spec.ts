@@ -48,13 +48,38 @@ describe("LeadRealtimeGateway connection authorization", () => {
     expect(emit).toHaveBeenCalledWith("lead.created", { id: 42 });
   });
 
-  it("emits translation parameters to the recipient's Sales and Expert rooms", () => {
+  it("publishes Wazzup notifications to the recipient's Sales rooms only", () => {
+    const emit = jest.fn();
+    const to = jest.fn().mockReturnValue({ emit });
+    const realtime = new LeadRealtimeGateway(jwt, prisma);
+    Object.assign(realtime, { server: { to } });
+
+    realtime.emitNotification(17, {
+      id: 5,
+      leadId: 42,
+      type: "LEAD_WAZZUP_INBOUND",
+      content: "Internal notification",
+      metadata: { params: { messageId: "provider-id" } },
+    } as unknown as NotificationLog);
+
+    expect(to.mock.calls).toEqual([[["sales:user:17", "sales:director:17"]]]);
+    expect(emit).toHaveBeenCalledWith("notification.created", {
+      id: 5,
+      leadId: 42,
+      type: "LEAD_WAZZUP_INBOUND",
+      metadata: { params: { messageId: "provider-id" } },
+      params: { messageId: "provider-id" },
+    });
+  });
+
+  it("keeps lead notification snapshots out of Sales rooms and preserves expert translation parameters", () => {
     const emit = jest.fn();
     const to = jest.fn().mockReturnValue({ emit });
     const realtime = new LeadRealtimeGateway(jwt, prisma);
     Object.assign(realtime, { server: { to } });
     const notification = {
       id: 5,
+      leadId: 42,
       type: "LEAD_CALLBACK_REMINDER",
       content: "Пора перезвонить: Әлия",
       metadata: { callbackId: 4, params: { leadName: "Әлия" } },
@@ -64,8 +89,16 @@ describe("LeadRealtimeGateway connection authorization", () => {
 
     expect(to.mock.calls).toEqual([["sales:user:17"], ["expert:user:17"]]);
     expect(emit).toHaveBeenCalledTimes(2);
-    expect(emit).toHaveBeenCalledWith("notification.created", {
+    expect(emit).toHaveBeenNthCalledWith(1, "notification.created", {
       id: 5,
+      leadId: 42,
+      type: "LEAD_CALLBACK_REMINDER",
+      metadata: null,
+      params: null,
+    });
+    expect(emit).toHaveBeenNthCalledWith(2, "notification.created", {
+      id: 5,
+      leadId: 42,
       type: "LEAD_CALLBACK_REMINDER",
       metadata: { callbackId: 4, params: { leadName: "Әлия" } },
       params: { leadName: "Әлия" },
@@ -73,7 +106,7 @@ describe("LeadRealtimeGateway connection authorization", () => {
   });
 
   it("joins a Sales Manager only to the shared new-lead room and their private room", async () => {
-    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_MANAGER" } });
+    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_MANAGER", permissions: [{ code: "SALES_LEADS_READ_UNASSIGNED" }, { code: "SALES_LEADS_MANAGE_OWN" }] } });
     const { client, join, disconnect } = socket();
 
     await gateway.handleConnection(client);
@@ -86,13 +119,41 @@ describe("LeadRealtimeGateway connection authorization", () => {
   });
 
   it("joins an expert only to that expert's private room", async () => {
-    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "EXPERT" } });
+    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "EXPERT", permissions: [{ code: "EXPERT_LEAD_CALLS_RESPOND" }] } });
     const { client, join } = socket();
 
     await gateway.handleConnection(client);
 
     expect(join).toHaveBeenCalledTimes(2);
     expect(join).toHaveBeenCalledWith("expert:user:17");
+  });
+
+  it("admits only authorized directors to their private SLA room and revokes the room when permission is lost", async () => {
+    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_DIRECTOR", deletedAt: null, permissions: [] } });
+    const blocked = socket();
+    await gateway.handleConnection(blocked.client);
+    expect(blocked.disconnect).toHaveBeenCalledWith(true);
+    expect(blocked.join.mock.calls).toEqual([["crm:user:17"]]);
+
+    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_DIRECTOR", deletedAt: null, permissions: [{ code: "SALES_SLA_REVIEW" }] } });
+    const allowed = socket();
+    await gateway.handleConnection(allowed.client);
+    expect(allowed.join.mock.calls).toEqual([["crm:user:17"], ["sales:director:17"]]);
+    const emit = jest.fn();
+    const to = jest.fn().mockReturnValue({ emit });
+    Object.assign(gateway, { server: { to } });
+    gateway.emitNotification(17, { id: 5, leadId: 42, taskId: 63, type: "LEAD_BRIEF_OVERDUE", metadata: { params: { taskId: 63 } }, content: "" } as unknown as NotificationLog);
+    expect(to.mock.calls).toEqual([["sales:director:17"]]);
+    expect(emit).toHaveBeenCalledWith("notification.created", {
+      id: 5,
+      type: "LEAD_BRIEF_OVERDUE",
+      leadId: 42,
+      metadata: { params: { taskId: 63 } },
+      params: { taskId: 63 },
+    });
+    findMany.mockResolvedValue([{ id: 17, deletedAt: null, role: { code: "SALES_DIRECTOR", deletedAt: null, permissions: [] } }]);
+    await gateway.revalidateSessions();
+    expect(allowed.disconnect).toHaveBeenCalledWith(true);
   });
 
   it("disconnects a different role even when its token is valid", async () => {
@@ -128,27 +189,28 @@ describe("LeadRealtimeGateway connection authorization", () => {
     const { client, join, disconnect } = socket();
     findUnique.mockImplementationOnce(async () => {
       Object.defineProperty(client, "connected", { value: false });
-      return { deletedAt: null, role: { code: "SALES_MANAGER" } };
+      return { deletedAt: null, role: { code: "SALES_MANAGER", permissions: [{ code: "SALES_LEADS_READ_UNASSIGNED" }, { code: "SALES_LEADS_MANAGE_OWN" }] } };
     });
     await gateway.handleConnection(client);
     expect(join.mock.calls).toEqual([["crm:user:17"]]);
     expect(disconnect).toHaveBeenCalledWith(true);
   });
 
-  it.each([null, { id: 17, deletedAt: new Date(), role: { code: "SALES_MANAGER" } }, { id: 17, deletedAt: null, role: { code: "EXPERT" } }])(
-    "revokes stale sessions after a missed access-change signal",
-    async user => {
-      findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_MANAGER" } });
-      const { client, disconnect } = socket();
-      await gateway.handleConnection(client);
-      findMany.mockResolvedValue(user ? [user] : []);
-      await gateway.revalidateSessions();
-      expect(disconnect).toHaveBeenCalledWith(true);
-    },
-  );
+  it.each([
+    null,
+    { id: 17, deletedAt: new Date(), role: { code: "SALES_MANAGER", permissions: [{ code: "SALES_LEADS_READ_UNASSIGNED" }, { code: "SALES_LEADS_MANAGE_OWN" }] } },
+    { id: 17, deletedAt: null, role: { code: "EXPERT", permissions: [{ code: "EXPERT_LEAD_CALLS_RESPOND" }] } },
+  ])("revokes stale sessions after a missed access-change signal", async user => {
+    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_MANAGER", permissions: [{ code: "SALES_LEADS_READ_UNASSIGNED" }, { code: "SALES_LEADS_MANAGE_OWN" }] } });
+    const { client, disconnect } = socket();
+    await gateway.handleConnection(client);
+    findMany.mockResolvedValue(user ? [user] : []);
+    await gateway.revalidateSessions();
+    expect(disconnect).toHaveBeenCalledWith(true);
+  });
 
   it("fails closed when periodic permission verification fails", async () => {
-    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_MANAGER" } });
+    findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_MANAGER", permissions: [{ code: "SALES_LEADS_READ_UNASSIGNED" }, { code: "SALES_LEADS_MANAGE_OWN" }] } });
     const { client, disconnect } = socket();
     await gateway.handleConnection(client);
     findMany.mockRejectedValueOnce(new Error("Database offline"));
@@ -160,7 +222,10 @@ describe("LeadRealtimeGateway connection authorization", () => {
     jest.useFakeTimers();
     try {
       verify.mockReturnValue({ sub: 17, exp: Date.now() / 1000 + 10 });
-      findUnique.mockResolvedValue({ deletedAt: null, role: { code: "SALES_MANAGER" } });
+      findUnique.mockResolvedValue({
+        deletedAt: null,
+        role: { code: "SALES_MANAGER", permissions: [{ code: "SALES_LEADS_READ_UNASSIGNED" }, { code: "SALES_LEADS_MANAGE_OWN" }] },
+      });
       const first = socket(),
         second = socket();
       await gateway.handleConnection(first.client);

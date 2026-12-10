@@ -10,6 +10,7 @@ import { CalculatorQuestionnaireService } from "../src/modules/lead/service/calc
 import { LeadExpertCallService } from "../src/modules/lead/service/lead-expert-call.service";
 import { LeadAvailabilityService } from "../src/modules/lead/service/lead-availability.service";
 import { ExpertLeadService } from "../src/modules/lead/service/expert-lead.service";
+import { SalesPaymentService } from "../src/modules/lead/service/sales-payment.service";
 import { LeadContractService } from "../src/modules/lead/service/lead-contract.service";
 import { SalesHandoffService } from "../src/modules/lead/service/sales-handoff.service";
 import { LeadGuestMeetingService } from "../src/modules/lead/service/lead-guest-meeting.service";
@@ -21,6 +22,15 @@ import { plainToInstance } from "class-transformer";
 import { validate } from "class-validator";
 import { CreateManualLeadV2Dto } from "../src/modules/lead/api/dto/sales/sales-v2.dto";
 import { getLocalDateParts } from "../src/common/helpers/timezone";
+import {
+  approveContractFileFixture,
+  assignedContractFixture,
+  bookingQualification,
+  finishSalesContract,
+  heldConsultation,
+  plannedParticipants,
+  salesSignatureFixture,
+} from "./sales-fixtures";
 
 const url = new URL(process.env.DATABASE_URL ?? "");
 if (!["127.0.0.1", "localhost"].includes(url.hostname) || !url.pathname.endsWith("_test")) throw new Error("Use a disposable local *_test database");
@@ -36,7 +46,7 @@ const realtime = new Proxy(
   },
 ) as LeadRealtimeGateway;
 const calculator = new CalculatorQuestionnaireService();
-const manual = new ManualLeadV2Service(prisma, new LeadIngestionRepository(prisma), calculator, realtime);
+const manual = new ManualLeadV2Service(prisma, new LeadIngestionRepository(prisma), calculator, realtime, new SalesLeadRepository(prisma));
 const sales = new SalesLeadRepository(prisma);
 const calls = new LeadExpertCallService(prisma, realtime);
 const availability = new LeadAvailabilityService(prisma);
@@ -99,6 +109,8 @@ async function main() {
   const owner = claims[0] ? manager : otherManager;
   await assert.rejects(manual.saveAnswers(claims[0] ? otherManager.id : manager.id, lead.id, { role: "parent", locale: "ru", answers: [] }));
   await manual.saveAnswers(owner.id, lead.id, { role: "parent", locale: "kk", answers: [{ questionId: "city", optionId: "almaty" }] });
+  const { cityOverride: city, ...qualification } = bookingQualification;
+  await sales.updateDetails(lead.id, owner.id, qualification);
   assert.equal(await prisma.leadSubmission.count({ where: { leadId: lead.id } }), 2);
   checked("only one Sales can accept; questionnaire snapshots and ownership preserved");
   const booking = {
@@ -106,6 +118,7 @@ async function main() {
     startTime: start.toISOString(),
     endTime: new Date(start.getTime() + 60 * 60_000).toISOString(),
     format: "ONLINE" as const,
+    plannedParticipants,
     comment: "Internal expert context",
   };
   const preview = await calls.preview(owner.id, lead.id, booking);
@@ -115,6 +128,7 @@ async function main() {
   await assert.rejects(guests.guestAccess(preview.invitationId));
   const { lead: rival } = await manual.create(owner.id, { ...draft, name: "Rival" });
   await sales.accept(rival.id, owner.id);
+  await sales.updateDetails(rival.id, owner.id, { ...qualification, city: "Шымкент" });
   const rivalPreview = await calls.preview(owner.id, rival.id, booking);
   const booked = await calls.savePreview(owner.id, lead.id, preview.invitationId);
   assert.equal((await calls.savePreview(owner.id, lead.id, preview.invitationId)).id, booked.id);
@@ -137,7 +151,7 @@ async function main() {
   assert(!JSON.stringify(access).includes(draft.email));
   await assert.rejects(guests.expertAccess(otherExpert.id, booked.id));
   await experts.saveQuestionnaire(expert.id, lead.id, { birthDate: "2008-04-17", favoriteSubjects: ["Math"], specialConditions: true, specialConditionsComment: "Confidential" });
-  await experts.followUp(expert.id, lead.id, { reason: "FOLLOW_UP", comment: "Client needs time" });
+  await experts.followUp(expert.id, lead.id, { reason: "FOLLOW_UP", comment: "Client needs time", actualParticipants: plannedParticipants, heldAt: new Date().toISOString() });
   await assert.rejects(guests.guestAccess(preview.invitationId));
   const followUp = await experts.detail(expert.id, lead.id);
   assert.equal(followUp.status, "RECALL");
@@ -160,13 +174,17 @@ async function main() {
     price: 1500000,
     currency: "KZT",
   };
-  const prepared = await Promise.all([contracts.prepare(expert.id, lead.id, identity), contracts.prepare(expert.id, lead.id, identity)]);
-  assert.equal(prepared[0].contract, null);
-  assert.equal(prepared[0].draft.leadId, prepared[1].draft!.leadId);
+  const preparerId = await assignedContractFixture(prisma, lead.id, identity);
+  const prepared = await Promise.all([contracts.prepareAssigned(preparerId, lead.id, identity), contracts.prepareAssigned(preparerId, lead.id, identity)]);
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).contractId, null);
+  assert(prepared[0].draft);
+  assert.equal(prepared[0].draft.leadId, prepared[1].draft.leadId);
+  await approveContractFileFixture(prisma, lead.id);
   assert.equal(await prisma.user.count({ where: { email: identity.email } }), 0);
   const confirmation = { signedAt: "2026-01-30T10:00:00Z", paidAt: "2026-01-31T10:00:00Z", amount: 1500000 };
-  await contracts.recordSignature(expert.id, lead.id, { signedAt: confirmation.signedAt });
-  const [conversion, repeat] = await Promise.all([contracts.confirm(expert.id, lead.id, confirmation), contracts.confirm(expert.id, lead.id, confirmation)]);
+  const payments = new SalesPaymentService(prisma, realtime);
+  const finish = (id: number, existingStudentId?: number) => finishSalesContract(prisma, contracts, payments, id, { ...confirmation, existingStudentId });
+  const [conversion, repeat] = await Promise.all([finish(lead.id), finish(lead.id)]);
   assert.equal(conversion.contract.id, repeat.contract.id);
   assert.equal(conversion.lead.status, "CONTRACT_PENDING");
   assert.equal(await prisma.studentPackage.count({ where: { studentId: conversion.contract.studentId } }), 0);
@@ -181,9 +199,14 @@ async function main() {
   await invitationService.accept({ token, password: "Strong-smoke-password" });
   await assert.rejects(invitationService.accept({ token, password: "Second-password" }));
   checked("contract preparation is idempotent; child account is separate; invitation is one-use and not an access token");
-  await assert.rejects(contracts.confirm(otherExpert.id, lead.id, confirmation));
+  await assert.rejects(contracts.sign(otherExpert.id, lead.id, "COMPANY", await salesSignatureFixture(prisma, lead.id)));
   await assert.rejects(contractRepo.updateMeta(conversion.contract.id, { price: 750000 }, expert.id));
-  await new SalesHandoffService(prisma, realtime).approve(director.id, lead.id);
+  const handoff = new SalesHandoffService(prisma, realtime);
+  const submitted = await handoff.submit(owner.id, lead.id, { materials: "Договор и анкета в CRM", nextSteps: "Согласовать первую встречу" });
+  await handoff.approve(director.id, lead.id);
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).status, "CONTRACT_PENDING");
+  assert.equal(await prisma.studentPackage.count({ where: { studentId: conversion.contract.studentId } }), 0);
+  await handoff.accept(expert.id, lead.id, submitted.revision!);
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).status, "CONVERTED");
   assert.equal((await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: conversion.contract.studentId } })).consultantProfileId, profile.id);
   assert.equal(
@@ -191,7 +214,7 @@ async function main() {
     10,
   );
   await assert.rejects(sales.reject(lead.id, owner.id, "Late rejection"));
-  checked("director handoff atomically converts and assigns a signed and paid deal");
+  checked("expert acceptance after director approval atomically converts and assigns a signed and paid deal");
   const offlinePreview = await calls.preview(owner.id, rival.id, { ...booking, format: "OFFICE", officeCode: "shymkent" });
   assert.equal(offlinePreview.guestUrl, null);
   assert.equal(offlinePreview.office?.testAddress, false);
@@ -202,22 +225,27 @@ async function main() {
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: rival.id } })).status, "OFFICE_INVITED");
   await assert.rejects(guests.guestAccess(offlinePreview.invitationId));
   await experts.followUp(expert.id, rival.id, { reason: "RESCHEDULED" });
-  const duplicateAccountLead = await prisma.lead.create({ data: { assignedExpertUserId: expert.id, status: "RECALL" } });
-  await contracts.prepare(expert.id, duplicateAccountLead.id, identity);
-  await assert.rejects(contracts.confirm(expert.id, duplicateAccountLead.id, confirmation));
-  await assert.rejects(contracts.confirm(expert.id, duplicateAccountLead.id, { ...confirmation, existingStudentId: conversion.contract.studentId }));
+  const duplicateAccountLead = await prisma.lead.create({
+    data: { assignedExpertUserId: expert.id, status: "RECALL", expertCalls: { create: heldConsultation(expert.id, owner.id) } },
+  });
+  await contracts.prepareAssigned(await assignedContractFixture(prisma, duplicateAccountLead.id, identity), duplicateAccountLead.id, identity);
+  await approveContractFileFixture(prisma, duplicateAccountLead.id);
+  await assert.rejects(finish(duplicateAccountLead.id));
+  await assert.rejects(finish(duplicateAccountLead.id, conversion.contract.studentId));
   await assert.rejects(calls.preview(owner.id, rival.id, { ...booking, format: "OFFICE", officeCode: "astana" }));
   await assert.rejects(calls.preview(owner.id, rival.id, { ...booking, endTime: new Date(start.getTime() + 30 * 60_000).toISOString() }));
   checked("offline uses the same confirmation flow without JaaS; unsupported office and duration rejected; existing account/contract guarded");
   // Competing previews on different leads must not reserve the same expert slot.
   const third = (await manual.create(owner.id, { ...draft, name: "Third" })).lead;
   await sales.accept(third.id, owner.id);
+  await sales.updateDetails(third.id, owner.id, { ...qualification, city });
   const previews = await Promise.all([calls.preview(owner.id, rival.id, booking), calls.preview(owner.id, third.id, booking)]);
   const collision = await Promise.allSettled([calls.savePreview(owner.id, rival.id, previews[0].invitationId), calls.savePreview(owner.id, third.id, previews[1].invitationId)]);
   assert.equal(collision.filter(r => r.status === "fulfilled").length, 1);
   checked("simultaneous booking race admits one reservation");
   const fourth = (await manual.create(owner.id, { ...draft, name: "Fourth" })).lead;
   await sales.accept(fourth.id, owner.id);
+  await sales.updateDetails(fourth.id, owner.id, { ...qualification, city });
   const laterBooking = { ...booking, startTime: new Date(start.getTime() + 4500_000).toISOString(), endTime: new Date(start.getTime() + 8100_000).toISOString() };
   const duplicatePreview = await calls.preview(owner.id, fourth.id, laterBooking);
   const sameSave = await Promise.all([
@@ -227,6 +255,7 @@ async function main() {
   assert.equal(sameSave[0].id, sameSave[1].id);
   const fifth = (await manual.create(owner.id, { ...draft, name: "Fifth" })).lead;
   await sales.accept(fifth.id, owner.id);
+  await sales.updateDetails(fifth.id, owner.id, { ...qualification, city });
   const cancellationPreview = await calls.preview(owner.id, fifth.id, {
     ...booking,
     startTime: new Date(start.getTime() + 9000_000).toISOString(),
@@ -242,11 +271,20 @@ async function main() {
   checked("same-preview save is idempotent under a race; cancelling and saving cannot both succeed");
   const reusable = await createUser("STUDENT", "reusable");
   await prisma.user.update({ where: { id: reusable.id }, data: { phoneNumber: `+8${run.slice(-10)}` } });
-  const reuseLead = await prisma.lead.create({ data: { displayName: "Reuse fixture", assignedSalesManagerId: owner.id, assignedExpertUserId: expert.id, status: "RECALL" } });
+  const reuseLead = await prisma.lead.create({
+    data: {
+      displayName: "Reuse fixture",
+      assignedSalesManagerId: owner.id,
+      assignedExpertUserId: expert.id,
+      status: "RECALL",
+      expertCalls: { create: heldConsultation(expert.id, owner.id) },
+    },
+  });
   const reuseIdentity = { ...identity, email: reusable.email, phone: `+8${run.slice(-10)}` };
-  await contracts.prepare(expert.id, reuseLead.id, reuseIdentity);
-  await assert.rejects(contracts.confirm(expert.id, reuseLead.id, confirmation), (error: any) => error.getResponse()?.code === "EXISTING_STUDENT_CONFIRMATION_REQUIRED");
-  const reused = await contracts.confirm(expert.id, reuseLead.id, { ...confirmation, existingStudentId: reusable.id });
+  await contracts.prepareAssigned(await assignedContractFixture(prisma, reuseLead.id, reuseIdentity), reuseLead.id, reuseIdentity);
+  await approveContractFileFixture(prisma, reuseLead.id);
+  await assert.rejects(finish(reuseLead.id), (error: any) => error.getResponse()?.code === "EXISTING_STUDENT_CONFIRMATION_REQUIRED");
+  const reused = await finish(reuseLead.id, reusable.id);
   assert.equal(reused.contract.studentId, reusable.id);
   assert.equal(reused.invitationRequired, false);
   const tooSoon = new Date(Date.now() + 3600_000);

@@ -2,6 +2,9 @@ import { Injectable } from "@nestjs/common";
 import { PrismaService } from "src/database/prisma.service";
 import { ConsultationStatus } from "generated/prisma/enums";
 import { ExpertSchedule } from "generated/prisma/client";
+import { lockExpertBookings } from "src/common/database/expert-booking-lock";
+import { loadExpertCalendar } from "src/common/calendar/staff-calendar.repository";
+import { leadTransaction } from "src/modules/lead/domain/lead-transaction";
 import { overlappingLeadCalls } from "src/modules/lead/domain/lead-call-reservation";
 import { ExpertScheduleItemDto } from "../api/dto/expert-schedule-item.dto";
 
@@ -17,19 +20,27 @@ export class ExpertScheduleRepository {
   }
 
   async replaceSchedule(expertUserId: number, items: ExpertScheduleItemDto[]): Promise<void> {
-    await this.prisma.$transaction([
-      this.prisma.expertSchedule.deleteMany({
-        where: { expertId: expertUserId },
-      }),
-      this.prisma.expertSchedule.createMany({
-        data: items.map(item => ({
-          expertId: expertUserId,
-          dayOfWeek: item.dayOfWeek,
-          startMinute: item.startMinute,
-          endMinute: item.endMinute,
-        })),
-      }),
-    ]);
+    await leadTransaction(this.prisma, async tx => {
+      await lockExpertBookings(tx, expertUserId);
+      const where = { expertId: expertUserId };
+      const previous = await tx.expertSchedule.findMany({ where, orderBy: [{ dayOfWeek: "asc" }, { startMinute: "asc" }] });
+      const replacements = items.map(({ dayOfWeek, startMinute, endMinute }) => ({ expertId: expertUserId, dayOfWeek, startMinute, endMinute }));
+      await tx.auditLog.create({
+        data: {
+          userId: expertUserId,
+          action: "EXPERT_AVAILABILITY_UPDATED",
+          entityType: "ExpertSchedule",
+          entityId: expertUserId,
+          details: { previous: JSON.parse(JSON.stringify(previous)), replacements },
+        },
+      });
+      await tx.expertSchedule.deleteMany({ where });
+      await tx.expertSchedule.createMany({ data: replacements });
+    });
+  }
+
+  staffCalendar(expertUserId: number, from: Date, to: Date) {
+    return loadExpertCalendar(this.prisma, expertUserId, from, to);
   }
 
   async findConsultantProfileByUserId(userId: number) {

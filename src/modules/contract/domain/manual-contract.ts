@@ -13,9 +13,10 @@ export function commercialTerms(
   installmentCount?: number,
   legacy = false,
   preserveExistingInstallments = false,
+  approvedPrice?: Prisma.Decimal,
 ) {
   if (!Object.hasOwn(TIER_SLOTS, subscriptionTier) || !TIER_SLOTS[subscriptionTier]) throw new BadRequestException("Select a paid tariff");
-  return paymentTerms(price, currency, paymentType, installmentCount, legacy, preserveExistingInstallments);
+  return paymentTerms(price, currency, paymentType, installmentCount, legacy, preserveExistingInstallments, approvedPrice);
 }
 
 export function paymentTerms(
@@ -25,11 +26,12 @@ export function paymentTerms(
   installmentCount?: number,
   legacy = false,
   preserveExistingInstallments = false,
+  approvedPrice?: Prisma.Decimal,
 ) {
   if (
     !Number.isFinite(price) ||
     price <= 0 ||
-    (!legacy && (!Number.isInteger(price) || ![1500000, 750000].includes(price))) ||
+    (!legacy && ![1500000, 750000].includes(price) && !approvedPrice?.equals(price)) ||
     (legacy ? !["KZT", "USD", "EUR"].includes(currency) : currency !== "KZT")
   )
     throw new BadRequestException("Contract price must be 1500000 KZT or 750000 KZT for Cambridge Line");
@@ -38,6 +40,7 @@ export function paymentTerms(
   const maximum = legacy && preserveExistingInstallments ? 120 : MAX_NEW_CONTRACT_INSTALLMENTS;
   if (!["FULL", "INSTALLMENT"].includes(paymentType) || !Number.isSafeInteger(count) || count! < 1 || count! > maximum || (paymentType === "FULL" ? count !== 1 : count! < 2))
     throw new BadRequestException(`FULL requires one payment; INSTALLMENT requires an explicit count from 2 to ${maximum}`);
+  if (approvedPrice?.times(100).lt(count!)) throw new BadRequestException("The approved price cannot be divided into the installment plan");
   return { paymentType, installmentCount: count! };
 }
 

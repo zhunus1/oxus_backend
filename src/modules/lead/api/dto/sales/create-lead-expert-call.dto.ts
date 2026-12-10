@@ -1,6 +1,7 @@
 import { Type } from "class-transformer";
 import { ApiProperty, ApiPropertyOptional } from "@nestjs/swagger";
-import { IsInt, IsISO8601, IsOptional, IsString, MaxLength, Min } from "class-validator";
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsInt, IsISO8601, IsOptional, IsString, MaxLength, Min, ValidateIf, ValidateNested } from "class-validator";
+import { ConsultationParticipantDto, ConsultationText } from "./consultation-brief.dto";
 
 export class CreateLeadExpertCallDto {
   @ApiProperty()
@@ -22,4 +23,17 @@ export class CreateLeadExpertCallDto {
   @IsString()
   @MaxLength(2000)
   comment?: string;
+
+  @ApiProperty({ type: [ConsultationParticipantDto] })
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(20)
+  @ValidateNested({ each: true })
+  @Type(() => ConsultationParticipantDto)
+  plannedParticipants: ConsultationParticipantDto[];
+
+  @ApiPropertyOptional({ description: "Specific unresolved question for a repeat consultation" })
+  @ValidateIf((_, value) => value !== undefined)
+  @ConsultationText(2000)
+  repeatPurpose?: string;
 }

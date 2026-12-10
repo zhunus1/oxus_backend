@@ -2,6 +2,7 @@
  * Run after nest build against a disposable local *_test database.
  */
 import "reflect-metadata";
+import { bookingQualification, plannedParticipants } from "./sales-fixtures";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -25,12 +26,23 @@ const { JwtAuthGuard } = built("./dist/src/modules/admin/auth/rbac/auth.guard.js
 const { RolesGuard } = built("./dist/src/modules/admin/auth/rbac/roles.guard.js");
 const { ExistsValidator } = built("./dist/src/common/validators/exists.validator.js");
 const { LeadExpertCallService } = built("./dist/src/modules/lead/service/lead-expert-call.service.js");
+const { WorkCalendarController, OwnWorkCalendarController } = built("./dist/src/modules/lead/api/work-calendar.controller.js");
+const { WorkCalendarService } = built("./dist/src/modules/lead/service/work-calendar.service.js");
+const assignFirstContactTask: typeof import("../src/modules/lead/domain/first-contact-task").assignFirstContactTask = built(
+  "./dist/src/modules/lead/domain/first-contact-task.js",
+).assignFirstContactTask;
 const databaseUrl = new URL(process.env.DATABASE_URL ?? "");
 assert(["localhost", "127.0.0.1"].includes(databaseUrl.hostname) && databaseUrl.pathname.endsWith("_test"), "Use a disposable local *_test PostgreSQL database");
 const prisma: PrismaServiceType = new PrismaService();
 const repo = new ConsultationRepository(prisma);
 const service = new ConsultationService(repo, { add: async () => {}, getJob: async () => null }, { logEvent: async () => {} }, {});
-const calls = new LeadExpertCallService(prisma, { emitLeadUpdated() {}, emitExpertLeadUpdated() {}, emitExpertCallRequested() {}, emitNotification() {} });
+const calls = new LeadExpertCallService(prisma, {
+  emitLeadUpdated() {},
+  emitExpertLeadUpdated() {},
+  emitExpertCallRequested() {},
+  emitExpertCallUpdated() {},
+  emitNotification() {},
+});
 const jwt = new JwtService();
 const runId = randomUUID();
 const secret = randomUUID();
@@ -51,7 +63,7 @@ async function fixture() {
   const profile = await prisma.consultantProfile.create({ data: { id: 1000000 + expert.id, userId: expert.id, isActive: true } });
   await prisma.studentPortrait.create({ data: { userId: student.id, consultantProfileId: profile.id } });
   for (let dayOfWeek = 1; dayOfWeek <= 7; dayOfWeek++) await prisma.expertSchedule.create({ data: { expertId: expert.id, dayOfWeek, startMinute: 0, endMinute: 1440 } });
-  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: sales, assignedExpertUserId: expert.id, status: "NEW" } });
+  const lead = await prisma.lead.create({ data: { ...bookingQualification, assignedSalesManagerId: sales, assignedExpertUserId: expert.id, status: "NEW" } });
   const start = new Date();
   start.setUTCDate(start.getUTCDate() + 3);
   start.setUTCHours(10, 0, 0, 0);
@@ -67,6 +79,94 @@ function http(id: number, method: "get" | "post" | "patch", path = "") {
 function shifted(dto: Awaited<ReturnType<typeof fixture>>["dto"], minutes: number) {
   return { ...dto, startTime: new Date(Date.parse(dto.startTime) + minutes * 60000).toISOString(), endTime: new Date(Date.parse(dto.endTime) + minutes * 60000).toISOString() };
 }
+
+test("HTTP: approved calendar exceptions protect existing expert reservations and block new bookings", async t => {
+  const f = await fixture();
+  const director = (await user("SALES_DIRECTOR")).id;
+  const calendar = `/sales/calendar/staff/${f.expert.id}`;
+  const day = f.dto.startTime.slice(0, 10);
+  const closed = { isWorking: false, reason: "Согласованное отсутствие эксперта" };
+  const put = (actorId: number) => request(app.getHttpServer()).put(`${calendar}/dates/${day}`).set("Authorization", auth(actorId)).send(closed);
+  await http(admin, "post").send(f.dto).expect(201);
+  await put(sales).expect(403);
+  await put(director).expect(200);
+  const read = (await request(app.getHttpServer()).get(calendar).query({ from: day, to: day }).set("Authorization", auth(director)).expect(200)).body;
+  assert.equal(read.days[0].windows.length, 0);
+  assert.equal(read.conflicts.consultations.length, 1);
+  const existing = await prisma.consultation.findFirstOrThrow({ where: { consultantProfileId: f.profile.id } });
+  assert.equal(existing.status, "REQUESTED");
+  const next = shifted(f.dto, 120);
+  await http(admin, "post").send(next).expect(409);
+  await assert.rejects(
+    calls.preview(sales, f.lead.id, {
+      expertUserId: f.expert.id,
+      startTime: next.startTime,
+      endTime: new Date(Date.parse(next.startTime) + 3_600_000).toISOString(),
+      format: "ONLINE",
+      plannedParticipants,
+    }),
+  );
+  await request(app.getHttpServer())
+    .put(`${calendar}/dates/${day}`)
+    .set("Authorization", auth(director))
+    .send({ active: false, reason: "Эксперт подтвердил доступность" })
+    .expect(200);
+  const urgent = {
+    expertUserId: f.expert.id,
+    startTime: next.startTime,
+    endTime: new Date(Date.parse(next.startTime) + 3_600_000).toISOString(),
+    format: "ONLINE",
+    plannedParticipants,
+  };
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(urgent.startTime) - 2 * 3_600_000 });
+  const preview = await calls.preview(sales, f.lead.id, urgent);
+  assert.equal(preview.requiresExpertConfirmation, true);
+  const pending = await calls.savePreview(sales, f.lead.id, preview.invitationId);
+  assert.equal(pending.status, "REQUESTED");
+  assert.equal(+pending.reservedUntil - Date.parse(urgent.endTime), 900_000);
+  await put(director).expect(200);
+  await assert.rejects(calls.respond(f.expert.id, pending.id, { action: "confirm" }), /outside the expert schedule/);
+  assert.equal((await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: pending.id } })).status, "REQUESTED");
+});
+
+test("HTTP: a floating day off, shifted break and a company holiday affect only new Sales deadlines", async () => {
+  const director = (await user("SALES_DIRECTOR")).id;
+  const manager = await user("SALES_MANAGER");
+  const path = `/sales/calendar/staff/${manager.id}`;
+  const put = (suffix: string, body: object) => request(app.getHttpServer()).put(suffix).set("Authorization", auth(director)).send(body);
+  const week = {
+    shifts: [1, 2, 3, 4, 5, 7].map(dayOfWeek => (dayOfWeek === 7 ? { dayOfWeek, startMinute: 600, endMinute: 960, breakStartMinute: 720, breakEndMinute: 780 } : { dayOfWeek })),
+  };
+  await put(`${path}/week`, { shifts: [...week.shifts.slice(0, 5), { dayOfWeek: 1 }] }).expect(400);
+  await put(`${path}/week`, week).expect(200);
+  const time = new Date("2026-12-04T13:50:00Z");
+  const firstTask = async () => {
+    const lead = await prisma.lead.create({ data: { assignedSalesManagerId: manager.id } });
+    return prisma.$transaction(tx => assignFirstContactTask(tx, lead.id, manager.id, time));
+  };
+  const original = await firstTask();
+  assert.equal(original.dueAt.toISOString(), "2026-12-06T05:20:00.000Z");
+  const holiday = "/sales/calendar/company/dates/2026-12-06";
+  await put(holiday, { isWorking: false, reason: "Согласованный праздничный выходной" }).expect(200);
+  const next = await firstTask();
+  assert.equal(next.dueAt.toISOString(), "2026-12-07T05:05:00.000Z");
+  const calendar = (await request(app.getHttpServer()).get("/sales/calendar/me").query({ from: "2026-12-05", to: "2026-12-07" }).set("Authorization", auth(manager.id)).expect(200))
+    .body;
+  assert.equal(calendar.timezone, "Asia/Almaty");
+  assert.deepEqual(
+    calendar.days.slice(0, 2).map((day: { windows: unknown[] }) => day.windows.length),
+    [0, 0],
+  );
+  assert.deepEqual(
+    calendar.conflicts.tasks.map((task: { id: number }) => task.id),
+    [original.id],
+  );
+  await put(`${path}/dates/2026-12-06`, { isWorking: true, startMinute: 600, endMinute: 960, breakStartMinute: 610, breakEndMinute: 630, reason: "Дежурство" }).expect(200);
+  const duty = await firstTask();
+  assert.equal(duty.dueAt.toISOString(), "2026-12-06T05:40:00.000Z");
+  assert.equal((await prisma.leadTask.findUniqueOrThrow({ where: { id: original.id } })).dueAt.toISOString(), original.dueAt.toISOString());
+  await put(holiday, { active: false, reason: "Завершение проверки" }).expect(200);
+});
 before(async () => {
   Logger.overrideLogger(false);
   process.env.JWT_SECRET = secret;
@@ -75,9 +175,10 @@ before(async () => {
   admin = (await user("ADMIN")).id;
   sales = (await user("SALES_MANAGER")).id;
   const module = await Test.createTestingModule({
-    controllers: [ConsultationController],
+    controllers: [ConsultationController, WorkCalendarController, OwnWorkCalendarController],
     providers: [
       { provide: ConsultationService, useValue: service },
+      { provide: WorkCalendarService, useValue: new WorkCalendarService(prisma) },
       { provide: ExistsValidator, useValue: new ExistsValidator(prisma) },
     ],
   })
@@ -174,7 +275,7 @@ test("HTTP: ordinary consultations cannot use the Sales brief buffer, which is r
   const f = await fixture();
   const startTime = f.dto.startTime;
   const endTime = new Date(Date.parse(startTime) + 3600_000).toISOString();
-  const booking = { expertUserId: f.expert.id, startTime, endTime, format: "ONLINE" };
+  const booking = { expertUserId: f.expert.id, startTime, endTime, format: "ONLINE", plannedParticipants };
   const preview = await calls.preview(sales, f.lead.id, booking);
   const buffer = await http(admin, "post").send(shifted(f.dto, 60)).expect(201);
   await assert.rejects(calls.savePreview(sales, f.lead.id, preview.invitationId), ConflictException);
@@ -194,7 +295,7 @@ test("PostgreSQL: a Sales save and an ordinary booking in its buffer cannot both
   const f = await fixture();
   const startTime = f.dto.startTime;
   const endTime = new Date(Date.parse(startTime) + 3600_000).toISOString();
-  const preview = await calls.preview(sales, f.lead.id, { expertUserId: f.expert.id, startTime, endTime, format: "ONLINE" });
+  const preview = await calls.preview(sales, f.lead.id, { expertUserId: f.expert.id, startTime, endTime, format: "ONLINE", plannedParticipants });
   const [salesResult, ordinary] = await Promise.allSettled([calls.savePreview(sales, f.lead.id, preview.invitationId), http(admin, "post").send(shifted(f.dto, 60))]);
   assert.equal(ordinary.status, "fulfilled");
   assert.equal(ordinary.value.status, salesResult.status === "fulfilled" ? 409 : 201);
@@ -236,7 +337,7 @@ for (const action of ["create", "move"] as const)
         (action === "create" ? http(admin, "post").send(f.dto) : http(admin, "patch", `/${existing.id}`).send({ startTime: f.dto.startTime, endTime: f.dto.endTime })).then(
           response => response,
         );
-      const crm = () => calls.create(sales, f.lead.id, { expertUserId: f.expert.id, startTime: f.dto.startTime, endTime: f.dto.endTime });
+      const crm = () => calls.create(sales, f.lead.id, { expertUserId: f.expert.id, startTime: f.dto.startTime, endTime: f.dto.endTime, plannedParticipants });
       const outcomes = await Promise.allSettled(attempt % 2 ? [crm(), ordinary()] : [ordinary(), crm()]);
       const codes = outcomes.map(result =>
         result.status === "rejected" ? result.reason.getStatus() : result.value.status === undefined || typeof result.value.status === "string" ? 201 : result.value.status,

@@ -1,3 +1,4 @@
+import { forbidCommercialRoleGrant } from "./commercial-role-access";
 import { LeadRealtimeGateway } from "../lead/realtime/lead-realtime.gateway";
 import { PUBLIC_DOCUMENT_SELECT } from "src/common/serialization/public-document";
 import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
@@ -582,6 +583,7 @@ export class AdminService {
       throw new BadRequestException("Роль не найдена");
     }
 
+    forbidCommercialRoleGrant(role.code);
     const hashed = await bcrypt.hash(dto.password, 10);
 
     const data: Prisma.UserCreateInput = {
@@ -688,10 +690,16 @@ export class AdminService {
       if (dto.roleId !== undefined) {
         // Role -> User lock order also covers a role-policy edit in another request.
         await tx.$queryRaw`SELECT "id" FROM "Role" WHERE "id" = ${dto.roleId} FOR KEY SHARE`;
-        await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${id} FOR NO KEY UPDATE`;
       }
-      const current = dto.roleId !== undefined ? await tx.user.findUniqueOrThrow({ where: { id }, select: { roleId: true } }) : undefined;
-      const revoked = current && current.roleId !== dto.roleId ? await this.wazzupAccess.revocableUsers(tx, { id }) : [];
+      await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${id} FOR NO KEY UPDATE`;
+      const current = await tx.user.findUniqueOrThrow({ where: { id }, select: { roleId: true, role: { select: { code: true } } } });
+      const roleChanged = dto.roleId !== undefined && current.roleId !== dto.roleId;
+      if (roleChanged) {
+        const nextRole = await tx.role.findUniqueOrThrow({ where: { id: dto.roleId }, select: { code: true } });
+        forbidCommercialRoleGrant(nextRole.code);
+      }
+      if (data.email !== undefined || data.phoneNumber !== undefined || data.password !== undefined) forbidCommercialRoleGrant(current.role.code);
+      const revoked = roleChanged ? await this.wazzupAccess.revocableUsers(tx, { id }) : [];
       const updated = await tx.user.update({
         where: { id },
         data,

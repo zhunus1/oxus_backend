@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, InternalServerErrorException, Logger, NotFoundException } from "@nestjs/common";
+import { BadRequestException, HttpException, Injectable, InternalServerErrorException, Logger, NotFoundException } from "@nestjs/common";
 import { ExpertScheduleRepository } from "../repository/expert-schedule.repository";
 import { PrismaService } from "src/database/prisma.service";
 import { UpdateExpertScheduleDto } from "../api/dto/update-expert-schedule.dto";
@@ -6,7 +6,9 @@ import messages from "src/configs/messages";
 import { GetAvailableSlotsDto } from "../api/dto/get-available-slots.dto";
 import { AvailableSlotEntity } from "../api/dto/available-slot.entity";
 import { MEETING_BOOKING_MIN_LEAD_MS } from "src/common/constants/booking.constants";
-import { getLocalDateParts, incrementCalendarDay, localDateKey, rangesOverlap, zonedLocalToUtc } from "src/common/helpers/timezone";
+import { rangesOverlap } from "src/common/helpers/timezone";
+import { expertDayWindows } from "src/common/calendar/expert-availability";
+import { availabilityDay, CALENDAR_DAY_MS, calendarTime, parseAvailabilityDate } from "src/common/calendar/work-calendar";
 
 const MAX_AVAILABILITY_RANGE_DAYS = 62;
 
@@ -86,7 +88,7 @@ export class ExpertScheduleService {
 
       return { success: true };
     } catch (error) {
-      if (error instanceof NotFoundException || error instanceof BadRequestException) throw error;
+      if (error instanceof HttpException) throw error;
 
       this.logger.error(`Error updating schedule: ${error}`);
       throw new InternalServerErrorException(messages.DATABASE_UPDATE_ERROR("ExpertSchedule", 0));
@@ -95,8 +97,8 @@ export class ExpertScheduleService {
 
   async getAvailableSlots(expertUserId: number, dto: GetAvailableSlotsDto): Promise<AvailableSlotEntity[]> {
     try {
-      const from = new Date(dto.from);
-      const to = new Date(dto.to);
+      const from = parseAvailabilityDate(dto.from);
+      const to = parseAvailabilityDate(dto.to);
 
       if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
         throw new BadRequestException("'from' and 'to' must be valid dates");
@@ -114,66 +116,28 @@ export class ExpertScheduleService {
         throw new NotFoundException(messages.NOT_FOUND("ConsultantProfile"));
       }
 
-      const schedule = await this.repo.findByExpertUserId(expertUserId);
-      if (schedule.length === 0) {
-        return [];
-      }
-
       const expertTimezone = consultantProfile.user?.timezone ?? "Asia/Almaty";
       const now = new Date();
       const minBookableStart = new Date(now.getTime() + MEETING_BOOKING_MIN_LEAD_MS);
-      const rangeStart = getLocalDateParts(from, expertTimezone);
-      const rangeEnd = getLocalDateParts(to, expertTimezone);
-      const nextDayAfterRange = incrementCalendarDay(rangeEnd.year, rangeEnd.month, rangeEnd.day);
-      const bookingRangeStart = zonedLocalToUtc(rangeStart.year, rangeStart.month, rangeStart.day, 0, expertTimezone);
-      const bookingRangeEnd = zonedLocalToUtc(nextDayAfterRange.year, nextDayAfterRange.month, nextDayAfterRange.day, 0, expertTimezone);
+      const rangeStart = availabilityDay(dto.from, from, expertTimezone);
+      const rangeEnd = availabilityDay(dto.to, to, expertTimezone);
+      const bookingRangeStart = calendarTime(rangeStart, 0, expertTimezone);
+      const bookingRangeEnd = calendarTime(rangeEnd, 1440, expertTimezone);
 
-      const [bookedConsultations, bookedLeadCalls] = await Promise.all([
+      const [bookedConsultations, bookedLeadCalls, schedule, calendar] = await Promise.all([
         this.repo.findConsultationsForExpertInRange(consultantProfile.id, bookingRangeStart, bookingRangeEnd),
         this.repo.findLeadCallsForExpertInRange(expertUserId, bookingRangeStart, bookingRangeEnd),
+        this.repo.findByExpertUserId(expertUserId),
+        this.repo.staffCalendar(expertUserId, bookingRangeStart, bookingRangeEnd),
       ]);
       const bookings = [...bookedConsultations, ...bookedLeadCalls.map(call => ({ startTime: call.startTime, endTime: call.reservedUntil ?? call.endTime }))];
 
       const result: AvailableSlotEntity[] = [];
-      const seenDays = new Set<string>();
-
-      let year = rangeStart.year;
-      let month = rangeStart.month;
-      let day = rangeStart.day;
-      const endKey = localDateKey(rangeEnd);
-
-      while (localDateKey({ year, month, day }) <= endKey) {
-        const dayKey = localDateKey({ year, month, day });
-        if (!seenDays.has(dayKey)) {
-          seenDays.add(dayKey);
-
-          const noonUtc = zonedLocalToUtc(year, month, day, 12 * 60, expertTimezone);
-          const { dayOfWeek } = getLocalDateParts(noonUtc, expertTimezone);
-          const daySchedule = schedule.filter(item => item.dayOfWeek === dayOfWeek);
-
-          for (const slot of daySchedule) {
-            const slotStart = zonedLocalToUtc(year, month, day, slot.startMinute, expertTimezone);
-            const slotEnd = zonedLocalToUtc(year, month, day, slot.endMinute, expertTimezone);
-
-            if (slotEnd <= now || slotStart < minBookableStart) {
-              continue;
-            }
-
-            const isBooked = bookings.some(booking => rangesOverlap(slotStart, slotEnd, booking.startTime, booking.endTime));
-
-            if (!isBooked) {
-              result.push(
-                new AvailableSlotEntity({
-                  startTime: slotStart,
-                  endTime: slotEnd,
-                  expertId: expertUserId,
-                }),
-              );
-            }
-          }
+      for (let day = rangeStart; day <= rangeEnd; day = new Date(+day + CALENDAR_DAY_MS)) {
+        for (const { startTime, endTime } of expertDayWindows(day, expertTimezone, schedule, calendar)) {
+          if (startTime < minBookableStart || bookings.some(booking => rangesOverlap(startTime, endTime, booking.startTime, booking.endTime))) continue;
+          result.push(new AvailableSlotEntity({ startTime, endTime, expertId: expertUserId }));
         }
-
-        ({ year, month, day } = incrementCalendarDay(year, month, day));
       }
 
       result.sort((a, b) => a.startTime.getTime() - b.startTime.getTime());

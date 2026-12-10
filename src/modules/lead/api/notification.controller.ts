@@ -13,7 +13,7 @@ export class NotificationController {
 
   @Get()
   list(@Req() req: UserRequest, @Query() query: NotificationQueryDto) {
-    return this.service.list(req.user.id, query);
+    return this.service.list(req.user.id, query, req.user.roleCode);
   }
 
   @Get("unread-count")
@@ -28,6 +28,6 @@ export class NotificationController {
 
   @Patch(":id/read")
   markRead(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {
-    return this.service.markRead(req.user.id, id);
+    return this.service.markRead(req.user.id, id, req.user.roleCode);
   }
 }

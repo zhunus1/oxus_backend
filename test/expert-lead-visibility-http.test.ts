@@ -1,5 +1,7 @@
 /** Run after nest build with DATABASE_URL pointing to a disposable local *_test database. */
 import "reflect-metadata";
+import { bookingQualification, plannedParticipants } from "./sales-fixtures";
+import { wazzupOff } from "./wazzup-off.fixture";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -22,12 +24,22 @@ const { ExpertLeadService } = built("./dist/src/modules/lead/service/expert-lead
 const { LeadRealtimeGateway } = built("./dist/src/modules/lead/realtime/lead-realtime.gateway.js");
 const { SalesV2Controller } = built("./dist/src/modules/lead/api/sales-v2.controller.js");
 const { SalesLeadController } = built("./dist/src/modules/lead/api/sales-lead.controller.js");
+const { SalesDealActionsController } = built("./dist/src/modules/lead/api/sales-deal-actions.controller.js");
+const { SalesResponsibleController } = built("./dist/src/modules/lead/api/sales-responsible.controller.js");
+const { SalesResponsibleService } = built("./dist/src/modules/lead/service/sales-responsible.service.js");
+const { SalesContactController } = built("./dist/src/modules/lead/api/sales-contact.controller.js");
+const { SalesContactService } = built("./dist/src/modules/lead/service/sales-contact.service.js");
 const { ExpertLeadController } = built("./dist/src/modules/lead/api/expert-lead.controller.js");
 const { ExpertLeadCallController } = built("./dist/src/modules/lead/api/expert-lead-call.controller.js");
 const { ManualLeadV2Service } = built("./dist/src/modules/lead/service/manual-lead-v2.service.js");
 const { CalculatorQuestionnaireService } = built("./dist/src/modules/lead/service/calculator-questionnaire.service.js");
 const { LeadAvailabilityService } = built("./dist/src/modules/lead/service/lead-availability.service.js");
 const { SalesLeadService } = built("./dist/src/modules/lead/service/sales-lead.service.js");
+const { SalesDealActionsService } = built("./dist/src/modules/lead/service/sales-deal-actions.service.js");
+const { ExpertConsultationBriefController, SalesConsultationMaterialsController } = built("./dist/src/modules/lead/api/consultation-brief.controller.js");
+const { ConsultationBriefService } = built("./dist/src/modules/lead/service/consultation-brief.service.js");
+const { SalesConsultationController } = built("./dist/src/modules/lead/api/sales-consultation.controller.js");
+const { SalesConsultationService } = built("./dist/src/modules/lead/service/sales-consultation.service.js");
 const { LeadContractService } = built("./dist/src/modules/lead/service/lead-contract.service.js");
 const { LeadGuestMeetingService } = built("./dist/src/modules/lead/service/lead-guest-meeting.service.js");
 const { LeadStudentInvitationService } = built("./dist/src/modules/lead/service/lead-student-invitation.service.js");
@@ -65,21 +77,26 @@ async function fixture() {
   await prisma.consultantProfile.create({ data: { id: 1000000 + expert.id, userId: expert.id, isActive: true } });
   for (let dayOfWeek = 1; dayOfWeek <= 7; dayOfWeek++) await prisma.expertSchedule.create({ data: { expertId: expert.id, dayOfWeek, startMinute: 0, endMinute: 1440 } });
   const createdAt = new Date("2020-01-01T00:00:00Z");
-  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: salesId, status: "NEW", createdAt, statusChangedAt: createdAt } });
+  const lead = await prisma.lead.create({ data: { ...bookingQualification, assignedSalesManagerId: salesId, status: "NEW", createdAt, statusChangedAt: createdAt } });
   const start = new Date();
   start.setUTCDate(start.getUTCDate() + 3);
   start.setUTCHours(10, 0, 0, 0);
-  return { expert, otherExpert, lead, booking: { expertUserId: expert.id, startTime: start.toISOString(), endTime: new Date(+start + 1800000).toISOString() } };
+  return {
+    expert,
+    otherExpert,
+    lead,
+    booking: { expertUserId: expert.id, startTime: start.toISOString(), endTime: new Date(+start + 1800000).toISOString(), plannedParticipants },
+  };
 }
 
-function http(id: number, method: "get" | "post" | "patch", path: string) {
+function http(id: number, method: "get" | "post" | "patch" | "put", path: string) {
   return request(app.getHttpServer())
     [method](`/api/v1${path}`)
     .set("Authorization", `Bearer ${jwt.sign({ sub: id }, { secret })}`);
 }
 
 function v2Booking(booking: Awaited<ReturnType<typeof fixture>>["booking"]) {
-  return { ...booking, format: "ONLINE", endTime: new Date(Date.parse(booking.startTime) + 3600_000).toISOString() };
+  return { ...booking, format: "ONLINE", endTime: new Date(Date.parse(booking.startTime) + 3600_000).toISOString(), plannedParticipants };
 }
 
 const { ExpertTaskController } = built("./dist/src/modules/lead/api/expert-task.controller.js");
@@ -102,11 +119,28 @@ before(async () => {
   }
   salesId = (await user("SALES_MANAGER")).id;
   const module = await Test.createTestingModule({
-    controllers: [SalesV2Controller, SalesLeadController, ExpertTaskController, ExpertLeadController, ExpertLeadCallController],
+    controllers: [
+      SalesV2Controller,
+      SalesLeadController,
+      SalesResponsibleController,
+      SalesContactController,
+      SalesDealActionsController,
+      SalesConsultationMaterialsController,
+      ExpertConsultationBriefController,
+      SalesConsultationController,
+      ExpertTaskController,
+      ExpertLeadController,
+      ExpertLeadCallController,
+    ],
     providers: [
       { provide: LeadExpertCallService, useValue: calls },
       { provide: ExpertLeadService, useValue: new ExpertLeadService(prisma, realtime) },
-      { provide: SalesLeadService, useValue: new SalesLeadService(new SalesLeadRepository(prisma), {}, realtime, {}) },
+      { provide: SalesLeadService, useValue: new SalesLeadService(new SalesLeadRepository(prisma), {}, realtime, { schedule: async () => {} }) },
+      { provide: SalesDealActionsService, useValue: new SalesDealActionsService(prisma, realtime, { schedule: async () => {} }) },
+      { provide: ConsultationBriefService, useValue: new ConsultationBriefService(prisma, realtime) },
+      { provide: SalesConsultationService, useValue: new SalesConsultationService(prisma, realtime) },
+      { provide: SalesResponsibleService, useValue: new SalesResponsibleService(prisma, realtime, wazzupOff) },
+      { provide: SalesContactService, useValue: new SalesContactService(prisma, realtime, wazzupOff) },
       { provide: LeadAvailabilityService, useValue: new LeadAvailabilityService(prisma) },
       ...[ManualLeadV2Service, CalculatorQuestionnaireService, LeadContractService, LeadGuestMeetingService, LeadStudentInvitationService].map(provide => ({
         provide,
@@ -190,13 +224,94 @@ for (const outcome of ["FOLLOW_UP", "NO_SHOW", "RESCHEDULED", "DECLINED"] as con
     } else {
       await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200);
       await prisma.leadExpertCall.update({ where: { id: call.id }, data: { startTime: new Date(Date.now() - 7200_000), endTime: new Date(Date.now() - 3600_000) } });
-      await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send({ reason: outcome }).expect(201);
-      await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send({ reason: outcome }).expect(409);
+      const outcomeDto = { reason: outcome, ...(outcome === "FOLLOW_UP" ? { actualParticipants: plannedParticipants, heldAt: new Date().toISOString() } : {}) };
+      await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send(outcomeDto).expect(201);
+      await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send(outcomeDto).expect(409);
     }
-    const expected = outcome === "FOLLOW_UP" ? "CONSULTATION_COMPLETED" : "ASSIGNED";
+    const expected = outcome === "FOLLOW_UP" ? "CONSULTATION_COMPLETED" : "IN_PROGRESS";
     assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).salesStage, expected);
     assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id, type: "LEAD_SALES_STAGE_CHANGED" } }), 2);
   });
+
+test("HTTP: a confirmed no-show schedules one action at the ten-minute deadline, even after repeat booking", async () => {
+  const { expert, lead, booking } = await fixture();
+  const path = `/sales/leads/${lead.id}/expert-calls`;
+  const noShow = (callId: number) => http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send({ callId, reason: "NO_SHOW", comment: "Семья не подключилась" });
+  let previousId = 0;
+  for (const delay of [1000, 2000]) {
+    const call = (await http(salesId, "post", path).send(booking).expect(201)).body;
+    await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200);
+    if (previousId) await noShow(previousId).expect(201);
+    await noShow(call.id).expect(409);
+    const startTime = new Date(Date.now() - 3_600_000 - delay);
+    await prisma.leadExpertCall.update({ where: { id: call.id }, data: { startTime, endTime: new Date(+startTime + 1_800_000) } });
+    await Promise.all([noShow(call.id).expect(201), noShow(call.id).expect(201)]);
+    const next = await prisma.leadTask.findMany({ where: { expertCallId: call.id, automationKey: { endsWith: ":REBOOK" }, cancelledAt: null, completedAt: null } });
+    assert.equal(next.length, 1);
+    assert.equal(+next[0].dueAt, +startTime + 600_000);
+    assert.equal(next[0].assigneeId, salesId);
+    const stored = await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } });
+    assert.equal(stored.outcome, "NO_SHOW");
+    assert.equal(await prisma.leadTask.count({ where: { expertCallId: call.id, automationKey: { endsWith: ":BRIEF" } } }), 0);
+    if (previousId) {
+      assert.equal(await prisma.leadTask.count({ where: { expertCallId: previousId, automationKey: { endsWith: ":REBOOK" }, completedAt: { not: null } } }), 1);
+    }
+    previousId = call.id;
+  }
+});
+
+test("HTTP: an ordinary callback preserves a confirmed consultation, then explicit rescheduling retains its history", async () => {
+  const { expert, lead, booking } = await fixture();
+  const sales = `/sales/leads/${lead.id}`;
+  const v2 = `/sales/v2/leads/${lead.id}`;
+  const call = (await http(salesId, "post", `${sales}/expert-calls`).send(booking).expect(201)).body;
+  await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200);
+  const scheduledFor = new Date(Math.ceil((Date.now() + 86_400_000) / 900_000) * 900_000).toISOString();
+  await http(salesId, "post", `${sales}/callbacks`).send({ requestId: randomUUID(), scheduledFor }).expect(201);
+  const current = await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } });
+  assert.equal(current.status, "CONFIRMED");
+  const disposition = `${sales}/consultations/${call.id}/outcome`;
+  await http(salesId, "post", disposition).send({ outcome: "RESCHEDULED", reason: "Семья попросила другое время" }).expect(200);
+  await http(salesId, "post", disposition).send({ outcome: "RESCHEDULED", reason: "Семья попросила другое время" }).expect(200);
+  assert.equal(await prisma.leadTask.count({ where: { expertCallId: call.id, automationKey: { endsWith: ":REBOOK" } } }), 1);
+  const preview = (
+    await http(salesId, "post", `${v2}/meeting-preview`)
+      .send({ ...v2Booking(booking), replacesCallId: call.id })
+      .expect(201)
+  ).body;
+  const newCall = (await http(salesId, "post", `${v2}/meetings`).send({ invitationId: preview.invitationId }).expect(201)).body;
+  assert.notEqual(newCall.id, call.id);
+  assert.equal(newCall.replacesCallId, call.id);
+  assert.equal((await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } })).outcome, "RESCHEDULED");
+  await http(salesId, "post", `${v2}/meeting-preview`)
+    .send({ ...v2Booking(booking), replacesCallId: call.id })
+    .expect(409);
+});
+
+test("HTTP: pause only cancels a consultation when it explicitly replaces the booking", async () => {
+  for (const cancelsBooking of [false, true]) {
+    const { expert, lead, booking } = await fixture();
+    const path = `/sales/leads/${lead.id}`;
+    const call = (await http(salesId, "post", `${path}/expert-calls`).send(booking).expect(201)).body;
+    const { meetingId } = (await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200)).body;
+    const stage = (await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).salesStage;
+    await http(salesId, "post", `${path}/pause`)
+      .send({
+        requestId: randomUUID(),
+        reason: "Семья согласовала паузу",
+        returnAt: booking.endTime,
+        ...(cancelsBooking ? { cancelCallId: call.id } : {}),
+      })
+      .expect(201);
+    assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).salesStage, stage);
+    const stored = await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } });
+    assert.equal(stored.status, cancelsBooking ? "CANCELLED" : "CONFIRMED");
+    assert.equal(stored.outcome, cancelsBooking ? "CANCELLED" : null);
+    assert.equal((await prisma.meeting.findUniqueOrThrow({ where: { id: meetingId } })).status, cancelsBooking ? "CANCELLED" : "SCHEDULED");
+    const open = await prisma.leadTask.count({ where: { leadId: lead.id, expertCallId: call.id, cancelledAt: null, completedAt: null } });
+    assert.equal(open, cancelsBooking ? 0 : 3);
+  }
+});
 
 test("HTTP: booking, rescheduling and declining keep only current consultation tasks and reminders", async () => {
   const { expert, lead, booking } = await fixture();
@@ -233,8 +348,11 @@ test("HTTP: booking, rescheduling and declining keep only current consultation t
     all.filter(task => task.assigneeId === salesId && !task.cancelledAt).map(task => task.id),
   );
   await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "decline" }).expect(200);
-  assert((await tasks()).every(task => task.cancelledAt));
-  assert.deepEqual(await managerTasks(), []);
+  const afterDecline = await tasks();
+  const toRebook = afterDecline.find(task => task.automationKey?.endsWith(":REBOOK"));
+  assert.ok(toRebook && !toRebook.cancelledAt);
+  assert(afterDecline.filter(task => task !== toRebook).every(task => task.cancelledAt));
+  assert.deepEqual(await managerTasks(), [toRebook.id]);
   assert.equal(
     await prisma.notificationLog.count({ where: { leadId: lead.id, status: "PENDING", type: { in: ["LEAD_CONSULTATION_CONFIRMATION_REMINDER", "LEAD_EXPERT_CALL_REMINDER"] } } }),
     0,
@@ -252,8 +370,10 @@ test("HTTP: saving a v2 invitation creates tasks once and a rescheduled outcome 
   const { meetingId } = (await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200)).body;
   await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send({ reason: "RESCHEDULED" }).expect(201);
   const tasks = await prisma.leadTask.findMany({ where: { leadId: lead.id } });
-  assert.equal(tasks.length, 3);
-  assert(tasks.every(task => task.expertCallId === call.id && task.cancelledAt && !task.completedAt));
+  assert.equal(tasks.length, 4);
+  const toRebook = tasks.find(task => task.automationKey?.endsWith(":REBOOK"));
+  assert.ok(toRebook && !toRebook.cancelledAt && !toRebook.completedAt);
+  assert(tasks.filter(task => task !== toRebook).every(task => task.expertCallId === call.id && task.cancelledAt && !task.completedAt));
   assert.equal((await prisma.meeting.findUniqueOrThrow({ where: { id: meetingId } })).status, "CANCELLED");
   await http(salesId, "post", `${path}/meeting-preview`).send(v2Booking(booking)).expect(201);
 });
@@ -310,15 +430,64 @@ test("HTTP: the full Sales reservation must fit before an expert break or end of
   await http(salesId, "post", path).send(dto).expect(201);
 });
 
-test("HTTP: a held meeting creates one brief and the agreed manager follow-up task", async () => {
+test("HTTP: both booking routes require qualification, and saving rechecks the edited lead", async () => {
+  const { lead, booking } = await fixture();
+  const leadPath = `/sales/leads/${lead.id}`;
+  const meetingPath = `/sales/v2/leads/${lead.id}`;
+  await http(salesId, "patch", leadPath).send({ decisionParticipants: null, qualification: "NEEDS_CLARIFICATION" }).expect(200);
+  const legacy = await http(salesId, "post", `${leadPath}/expert-calls`).send(booking).expect(409);
+  const preview = await http(salesId, "post", `${meetingPath}/meeting-preview`).send(v2Booking(booking)).expect(409);
+  for (const response of [legacy, preview]) {
+    assert.equal(response.body.code, "LEAD_QUALIFICATION_INCOMPLETE");
+    assert.deepEqual(response.body.fields, ["decisionParticipants", "qualification"]);
+  }
+  const edited = await http(salesId, "patch", leadPath).send({ decisionParticipants: "  Родитель и ученик  ", qualification: "QUALIFIED" }).expect(200);
+  assert.equal(edited.body.decisionParticipants, "Родитель и ученик");
+  const savedPreview = await http(salesId, "post", `${meetingPath}/meeting-preview`).send(v2Booking(booking)).expect(201);
+  const { invitationId } = savedPreview.body;
+  await http(salesId, "patch", leadPath).send({ admissionYear: null }).expect(200);
+  const save = await http(salesId, "post", `${meetingPath}/meetings`).send({ invitationId }).expect(409);
+  assert.equal(save.body.code, "LEAD_QUALIFICATION_INCOMPLETE");
+  assert.deepEqual(save.body.fields, ["admissionYear"]);
+  assert.equal(await prisma.leadExpertCall.count({ where: { leadId: lead.id } }), 0);
+  await http(salesId, "patch", leadPath).send({ admissionYear: bookingQualification.admissionYear }).expect(200);
+  await http(salesId, "post", `${meetingPath}/meetings`).send({ invitationId }).expect(201);
+});
+
+test("HTTP: a booked consultation stays with the expert and only the new Sales owner can open it", async () => {
+  const { expert, lead, booking } = await fixture();
+  const [director, next] = await Promise.all([user("SALES_DIRECTOR"), user("SALES_MANAGER")]);
+  const path = `/sales/v2/leads/${lead.id}`;
+  const { invitationId } = (await http(salesId, "post", `${path}/meeting-preview`).send(v2Booking(booking)).expect(201)).body;
+  const save = (managerId: number) => http(managerId, "post", `${path}/meetings`).send({ invitationId });
+  const { id } = (await save(salesId).expect(201)).body;
+  const expertPath = `/expert/lead-calls/${id}`;
+  const confirmed = (await http(expert.id, "patch", `${expertPath}/respond`).send({ action: "confirm" }).expect(200)).body;
+  const meeting = await prisma.meeting.findUniqueOrThrow({ where: { id: confirmed.meetingId } });
+  await http(director.id, "patch", `/sales/leads/${lead.id}/responsible`).send({ expectedManagerId: salesId, managerId: next.id, requestId: randomUUID() }).expect(200);
+  await save(salesId).expect(404);
+  const reopened = (await save(next.id).expect(201)).body;
+  assert.equal(reopened.id, id);
+  assert.equal(reopened.invitationId, invitationId);
+  assert.equal(reopened.meetingId, meeting.id);
+  assert.equal(reopened.expertUserId, expert.id);
+  assert.equal(reopened.salesManagerId, next.id);
+  assert.equal((await http(expert.id, "get", expertPath).expect(200)).body.meetingId, meeting.id);
+  assert.deepEqual(await prisma.meeting.findUniqueOrThrow({ where: { id: meeting.id } }), meeting);
+});
+
+test("HTTP: a held meeting sends the follow-up task and notification to the current manager", async () => {
   const { expert, otherExpert, lead, booking } = await fixture();
   const call = (await http(salesId, "post", `/sales/leads/${lead.id}/expert-calls`).send(booking).expect(201)).body;
   await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200);
   const now = Date.now();
   await prisma.leadExpertCall.update({ where: { id: call.id }, data: { startTime: new Date(now - 7200_000), endTime: new Date(now - 3600_000) } });
+  const currentManager = await user("SALES_MANAGER");
+  await prisma.lead.update({ where: { id: lead.id }, data: { assignedSalesManagerId: currentManager.id } });
   const nextActionAt = new Date(now + 86400_000).toISOString();
-  await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send({ reason: "FOLLOW_UP", nextActionAt }).expect(201);
-  await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send({ reason: "FOLLOW_UP", nextActionAt }).expect(409);
+  const fact = { reason: "FOLLOW_UP", nextActionAt, actualParticipants: plannedParticipants, heldAt: new Date(now - 3600_000).toISOString() };
+  await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send(fact).expect(201);
+  await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send(fact).expect(409);
   const completed = await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } });
   const tasks = await prisma.leadTask.findMany({ where: { expertCallId: call.id } });
   assert.equal(tasks.length, 5);
@@ -326,9 +495,12 @@ test("HTTP: a held meeting creates one brief and the agreed manager follow-up ta
   const followUp = tasks.find(task => task.automationKey?.endsWith(":FOLLOW_UP"));
   assert(brief && followUp && completed.completedAt);
   assert.equal(brief.assigneeId, expert.id);
-  assert.equal(+brief.dueAt, +completed.completedAt + 900_000);
-  assert.equal(followUp.assigneeId, salesId);
+  assert.equal(+brief.dueAt, Date.parse(fact.heldAt) + 900_000);
+  assert.equal(followUp.assigneeId, currentManager.id);
   assert.equal(followUp.dueAt.toISOString(), nextActionAt);
+  assert.equal(completed.salesManagerId, salesId);
+  const notification = await prisma.notificationLog.findFirstOrThrow({ where: { leadId: lead.id, type: "LEAD_FOLLOW_UP" } });
+  assert.equal(notification.userId, currentManager.id);
   assert.equal(tasks.filter(task => task.cancelledAt).length, 2);
   const myTasks = await http(expert.id, "get", "/expert/leads/tasks").query({ completed: false }).expect(200);
   assert.deepEqual(
@@ -337,8 +509,8 @@ test("HTTP: a held meeting creates one brief and the agreed manager follow-up ta
   );
   const taskPath = `/expert/leads/${lead.id}/tasks/${brief.id}`;
   await http(otherExpert.id, "patch", taskPath).send({ completed: true }).expect(404);
-  await http(expert.id, "patch", taskPath).send({ completed: true }).expect(200);
-  assert.equal((await http(expert.id, "get", "/expert/leads/tasks").query({ completed: false }).expect(200)).body.meta.total, 0);
+  await http(expert.id, "patch", taskPath).send({ completed: true }).expect(409);
+  assert.equal((await http(expert.id, "get", "/expert/leads/tasks").query({ completed: false }).expect(200)).body.meta.total, 1);
 });
 
 test("HTTP: a repeat consultation preserves the agreed offer stage", async () => {
@@ -349,9 +521,142 @@ test("HTTP: a repeat consultation preserves the agreed offer stage", async () =>
   await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200);
   const now = Date.now();
   await prisma.leadExpertCall.update({ where: { id: call.id }, data: { startTime: new Date(now - 7200_000), endTime: new Date(now - 3600_000) } });
-  await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`).send({ reason: "FOLLOW_UP" }).expect(201);
+  await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`)
+    .send({ reason: "FOLLOW_UP", actualParticipants: plannedParticipants, heldAt: new Date(now).toISOString() })
+    .expect(201);
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).salesStage, "POTENTIAL_CLIENT");
   assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id, type: "LEAD_SALES_STAGE_CHANGED" } }), 0);
+});
+
+test("HTTP: consultation brief records attendance, independent deadlines, permissions and version history", async () => {
+  const { expert, otherExpert, lead, booking } = await fixture();
+  const v2 = `/sales/v2/leads/${lead.id}`;
+  const bookingDto = v2Booking(booking);
+  await http(salesId, "post", `${v2}/meeting-preview`)
+    .send({ ...bookingDto, plannedParticipants: [] })
+    .expect(400);
+  const preview = (await http(salesId, "post", `${v2}/meeting-preview`).send(bookingDto).expect(201)).body;
+  const call = (await http(salesId, "post", `${v2}/meetings`).send({ invitationId: preview.invitationId }).expect(201)).body;
+  assert.deepEqual(call.plannedParticipants, plannedParticipants);
+  assert.equal(call.bookingDecisionParticipants, bookingQualification.decisionParticipants);
+  assert.equal(call.bookedByManagerId, salesId);
+  assert.equal(call.isRepeat, false);
+  const materials = `/sales/leads/${lead.id}/consultations/${call.id}/materials`;
+  const briefPath = `/expert/leads/${lead.id}/consultations/${call.id}/brief`;
+  const followUp = `/expert/leads/${lead.id}/follow-up`;
+  const actualParticipants = [plannedParticipants[0]];
+  const heldAt = new Date(Date.now() - 1_800_000).toISOString();
+  const nextActionAt = new Date(Date.now() + 86_400_000).toISOString();
+  const brief = {
+    requestId: randomUUID(),
+    expectedRevision: 0,
+    decisionParticipants: "Мать и отец",
+    admissionGoal: "Поступление на инженерную программу",
+    admissionYear: 2028,
+    academicProfile: "11 класс, IELTS 6.5",
+    conclusion: "Профиль подходит для инженерных программ",
+    recommendations: "Сравнить две программы",
+    constraintsAndChecks: "Проверить требования",
+    familyReaction: "Интерес к обеим программам",
+    familyConcerns: "Уточняют стоимость",
+    purchaseReadiness: "Пока обсуждают",
+    nextStep: "Сравнить программы",
+    nextStepAt: nextActionAt,
+    nextStepOwner: "Менеджер",
+    promisedMaterials: "Список программ",
+    offer: { calculationOwner: "Менеджер", calculationDueAt: nextActionAt },
+  };
+  await http(expert.id, "put", briefPath).send(brief).expect(409);
+  await http(expert.id, "patch", `/expert/leads/${lead.id}/questionnaire`).send({ additionalInformation: "Исходная анкета эксперта" }).expect(200);
+  await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(200);
+  await http(expert.id, "post", followUp).send({ callId: call.id, reason: "FOLLOW_UP", actualParticipants }).expect(409);
+  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { startTime: new Date(Date.now() - 7_200_000), endTime: new Date(Date.now() - 3_600_000) } });
+  await http(expert.id, "post", followUp).send({ callId: call.id, reason: "FOLLOW_UP", heldAt }).expect(400);
+  await http(expert.id, "post", followUp).send({ callId: call.id, reason: "FOLLOW_UP", actualParticipants }).expect(400);
+  const fact = { callId: call.id, reason: "FOLLOW_UP", actualParticipants, heldAt, nextActionAt };
+  await Promise.all([http(expert.id, "post", followUp).send(fact).expect(201), http(expert.id, "post", followUp).send(fact).expect(201)]);
+  const awaiting = (await http(salesId, "get", materials).expect(200)).body;
+  assert.deepEqual(awaiting.actualParticipants, actualParticipants);
+  assert.equal(awaiting.heldAt, heldAt);
+  assert.equal(awaiting.briefStatus, "OVERDUE");
+  assert.equal(awaiting.brief, null);
+  const tasks = await prisma.leadTask.findMany({ where: { expertCallId: call.id } });
+  const briefTasks = tasks.filter(task => task.automationKey?.endsWith(":BRIEF"));
+  assert.equal(briefTasks.length, 1);
+  assert.equal(+briefTasks[0].dueAt, Date.parse(heldAt) + 900_000);
+  assert.equal(tasks.find(task => task.automationKey?.endsWith(":FOLLOW_UP"))?.dueAt.toISOString(), nextActionAt);
+  await http(expert.id, "patch", `/expert/leads/${lead.id}/tasks/${briefTasks[0].id}`).send({ completed: true }).expect(409);
+  await prisma.lead.update({ where: { id: lead.id }, data: { assignedExpertUserId: otherExpert.id } });
+  const openTasks = (await http(expert.id, "get", "/expert/leads/tasks").query({ completed: false }).expect(200)).body.data;
+  assert.ok(openTasks.some((task: { id: number }) => task.id === briefTasks[0].id));
+  await http(otherExpert.id, "get", briefPath).expect(404);
+  await http(otherExpert.id, "put", briefPath).send(brief).expect(404);
+  await http(salesId, "put", briefPath).send(brief).expect(403);
+  const otherManager = await user("SALES_MANAGER");
+  await http(otherManager.id, "get", materials).expect(404);
+  await http(expert.id, "put", briefPath)
+    .send({ ...brief, academicProfile: " " })
+    .expect(400);
+  await http(expert.id, "put", briefPath)
+    .send({ ...brief, offer: { calculationOwner: "Менеджер" } })
+    .expect(400);
+  const [one, two] = await Promise.all([http(expert.id, "put", briefPath).send(brief).expect(200), http(expert.id, "put", briefPath).send(brief).expect(200)]);
+  assert.equal(one.body.brief.revision, 1);
+  assert.equal(two.body.brief.revision, 1);
+  const second = { ...brief, requestId: randomUUID(), expectedRevision: 1, familyReaction: "Готовы обсудить предложение" };
+  await http(expert.id, "put", briefPath).send(second).expect(200);
+  await http(expert.id, "put", briefPath).send(brief).expect(200);
+  const report = (await http(salesId, "get", materials).expect(200)).body;
+  assert.equal(report.briefStatus, "SUBMITTED_LATE");
+  assert.equal(report.brief.revision, 2);
+  assert.equal(report.brief.submittedById, expert.id);
+  assert.deepEqual(
+    report.history.map((row: { revision: number }) => row.revision),
+    [2, 1],
+  );
+  assert.equal(report.questionnaire.additionalInformation, "Исходная анкета эксперта");
+  assert.ok((await prisma.leadTask.findUniqueOrThrow({ where: { id: briefTasks[0].id } })).completedAt);
+  const listing = `/sales/leads/${lead.id}/consultation-materials`;
+  assert.equal((await http(salesId, "get", listing).expect(200)).body.data[0].briefStatus, "SUBMITTED_LATE");
+  await http(otherManager.id, "get", listing).expect(404);
+
+  const startTime = new Date(Date.parse(bookingDto.startTime) + 86_400_000).toISOString();
+  const endTime = new Date(Date.parse(startTime) + 3_600_000).toISOString();
+  const repeated = { ...bookingDto, startTime, endTime, repeatPurpose: "Проверить требования двух программ" };
+  await http(salesId, "post", `${v2}/meeting-preview`)
+    .send({ ...repeated, repeatPurpose: undefined })
+    .expect(400);
+  const another = (await http(salesId, "post", `${v2}/meeting-preview`).send(repeated).expect(201)).body;
+  const newCall = (await http(salesId, "post", `${v2}/meetings`).send({ invitationId: another.invitationId }).expect(201)).body;
+  assert.equal(newCall.isRepeat, true);
+  assert.equal(newCall.repeatPurpose, repeated.repeatPurpose);
+  await http(expert.id, "patch", `/expert/lead-calls/${newCall.id}/respond`).send({ action: "confirm" }).expect(200);
+  const workday = new Date("2026-11-23T05:00:00.000Z");
+  await prisma.leadExpertCall.update({
+    where: { id: newCall.id },
+    data: {
+      startTime: new Date(+workday - 3_600_000),
+      endTime: workday,
+    },
+  });
+  await http(expert.id, "post", followUp).send({ callId: newCall.id, reason: "FOLLOW_UP", heldAt: workday, actualParticipants }).expect(201);
+  const defaultNext = await prisma.leadTask.findFirstOrThrow({ where: { expertCallId: newCall.id, automationKey: { endsWith: ":FOLLOW_UP" } } });
+  assert.equal(defaultNext.dueAt.toISOString(), "2026-11-23T07:00:00.000Z");
+  const repeatBrief = `/expert/leads/${lead.id}/consultations/${newCall.id}/brief`;
+  const readyOffer = { packageName: "Сопровождение", scope: "Сравнение программ", price: 150000, currency: "KZT", terms: "Согласованный график оплаты" };
+  await http(expert.id, "put", repeatBrief)
+    .send({ ...brief, offer: readyOffer })
+    .expect(200);
+  assert.equal((await http(expert.id, "get", repeatBrief).expect(200)).body.brief.revision, 1);
+  assert.equal((await http(salesId, "get", materials).expect(200)).body.brief.revision, 2);
+  const director = await user("SALES_DIRECTOR");
+  await http(director.id, "post", `/sales/leads/${lead.id}/consultations/${call.id}/correct-outcome`).send({ outcome: "NO_SHOW", reason: "Исправление факта" }).expect(200);
+  const corrected = (await http(salesId, "get", materials).expect(200)).body;
+  assert.equal(corrected.briefStatus, "VOIDED");
+  assert.equal(corrected.history.length, 2);
+  await http(expert.id, "put", briefPath)
+    .send({ ...second, requestId: randomUUID(), expectedRevision: 2 })
+    .expect(409);
 });
 
 test("HTTP: NEW sorts both consultation statuses by status change before pagination, with ID breaking ties", async () => {
@@ -397,3 +702,38 @@ for (const [tab, status] of [
       [second.id, first.id],
     );
   });
+
+test("HTTP: a missed call or contact restriction retains an existing consultation and its expert work", async () => {
+  const { expert, lead, booking } = await fixture();
+  await prisma.lead.update({ where: { id: lead.id }, data: { phoneNumber: "+77076809192" } });
+  const sales = `/sales/leads/${lead.id}`;
+  const call = (await http(salesId, "post", `${sales}/expert-calls`).send(booking).expect(201)).body;
+  const expertPath = `/expert/lead-calls/${call.id}`;
+  const confirmed = (await http(expert.id, "patch", `${expertPath}/respond`).send({ action: "confirm" }).expect(200)).body;
+  const active = await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } });
+  await http(salesId, "post", `${sales}/contact-attempts`)
+    .send({
+      requestId: randomUUID(),
+      occurredAt: new Date().toISOString(),
+      channel: "PHONE",
+      outcome: "NO_ANSWER",
+      nextActionAt: new Date(Date.now() + 86_400_000).toISOString(),
+    })
+    .expect(201);
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).salesStage, active.salesStage);
+  await http(salesId, "post", `${sales}/contact-restriction`).send({ reason: "Семья просит прекратить исходящие контакты" }).expect(200);
+  const appointment = (await http(expert.id, "get", expertPath).expect(200)).body;
+  assert.equal(appointment.status, "CONFIRMED");
+  assert.equal(appointment.meetingId, confirmed.meetingId);
+  const task = await prisma.leadTask.findFirstOrThrow({ where: { expertCallId: call.id, assigneeId: expert.id, automationKey: { endsWith: ":MEETING" } } });
+  assert.equal(task.cancelledAt, null);
+  const preview = await http(salesId, "post", `/sales/v2/leads/${lead.id}/meeting-preview`).send(v2Booking(booking)).expect(409);
+  assert.equal(preview.body.code, "CONTACT_RESTRICTED");
+  const now = Date.now();
+  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { startTime: new Date(now - 7200_000), endTime: new Date(now - 3600_000) } });
+  await http(expert.id, "post", `/expert/leads/${lead.id}/follow-up`)
+    .send({ reason: "FOLLOW_UP", actualParticipants: plannedParticipants, heldAt: new Date(now).toISOString() })
+    .expect(201);
+  assert.equal(await prisma.leadTask.count({ where: { expertCallId: call.id, automationKey: { endsWith: ":FOLLOW_UP" }, cancelledAt: null } }), 0);
+  assert.equal(await prisma.leadTask.count({ where: { expertCallId: call.id, assigneeId: expert.id, automationKey: { endsWith: ":BRIEF" }, cancelledAt: null } }), 1);
+});

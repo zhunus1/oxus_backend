@@ -10,6 +10,12 @@ export class NotificationQueryDto {
   @IsBoolean()
   includeScheduled?: boolean = false;
 
+  @ApiPropertyOptional({ default: false, description: "Include cancelled reminders in the recipient's history" })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === "true")
+  @IsBoolean()
+  includeCancelled?: boolean = false;
+
   @ApiPropertyOptional({ default: 1 })
   @Type(() => Number)
   @IsInt()

@@ -5,6 +5,8 @@ import type { LeadIngestionService } from "./lead-ingestion.service";
 import type { CreateLeadDto } from "../api/dto/create-lead.dto";
 import { LeadService } from "./lead.service";
 
+jest.mock("generated/prisma/client", () => ({ Prisma: { TransactionIsolationLevel: { Serializable: "Serializable" } } }));
+
 jest.mock("src/database/prisma.service", () => ({ PrismaService: class {} }));
 jest.mock("./lead-ingestion.service", () => ({ LeadIngestionService: class {} }));
 

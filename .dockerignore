@@ -17,11 +17,18 @@ coverage
 # Secrets and local environment
 .env
 .env.*
+**/.env
+**/.env.*
 *.key
 *.pem
 *.p12
 *.pfx
 *.pk
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/*.pk
 
 # Logs, temporary files, and local diagnostics
 *.log

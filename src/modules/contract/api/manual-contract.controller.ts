@@ -6,7 +6,7 @@ import { JwtAuthGuard } from "src/modules/admin/auth/rbac/auth.guard";
 import { RolesGuard } from "src/modules/admin/auth/rbac/roles.guard";
 import { Roles } from "src/modules/admin/auth/rbac/roles.decorator";
 import { ManualContractService } from "../service/manual-contract.service";
-import { ConfirmInstallmentDto, ConfirmManualContractDto, RecordContractSignatureDto } from "./dto/manual-contract.dto";
+import { ConfirmInstallmentDto } from "./dto/manual-contract.dto";
 import { ContractSchedulePreviewDto } from "./dto/contract-schedule-preview.dto";
 import { installmentSchedule, paymentTerms } from "../domain/manual-contract";
 
@@ -26,21 +26,22 @@ export class ManualContractController {
     return { ...terms, price: dto.price, currency: dto.currency, installments: installmentSchedule(dto.price, terms.installmentCount, new Date(dto.firstPaidAt)) };
   }
 
-  @ApiResponse({ status: 201, schema: contractResponse })
+  @ApiResponse({ status: 403, description: "Use the authorized Sales signature workflow" })
   @Post(":id/manual-signature")
-  signature(@Req() req: UserRequest, @Param("id") id: string, @Body() dto: RecordContractSignatureDto) {
-    return this.contracts.recordSignature(id, req.user.id, dto, req.user.roleCode === "ADMIN");
+  signature() {
+    return this.contracts.obsoleteConfirmation();
   }
 
-  @ApiResponse({ status: 201, schema: contractResponse })
+  @ApiResponse({ status: 403, description: "Use the separate signature and payment workflows" })
   @Post(":id/confirm-manual")
-  confirm(@Req() req: UserRequest, @Param("id") id: string, @Body() dto: ConfirmManualContractDto) {
-    return this.contracts.confirm(id, req.user.id, dto, req.user.roleCode === "ADMIN");
+  confirm() {
+    return this.contracts.obsoleteConfirmation();
   }
 
   @ApiResponse({ status: 201, schema: contractResponse })
+  @Roles("SALES_DIRECTOR")
   @Post(":id/installments/:number/confirm")
   confirmInstallment(@Req() req: UserRequest, @Param("id") id: string, @Param("number", ParseIntPipe) number: number, @Body() dto: ConfirmInstallmentDto) {
-    return this.contracts.confirmInstallment(id, number, req.user.id, dto, req.user.roleCode === "ADMIN");
+    return this.contracts.confirmInstallment(id, number, req.user.id, dto);
   }
 }

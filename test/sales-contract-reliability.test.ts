@@ -46,6 +46,10 @@ const OfficeManualAdapter = klass("modules/lead/service/office-manual.adapter", 
 const LegacyContactFormAdapter = klass("modules/lead/service/legacy-contact-form.adapter", "LegacyContactFormAdapter");
 const ExpressAdapter = klass("modules/lead/service/express.adapter", "ExpressAdapter");
 const LeadRealtimeGateway = klass("modules/lead/realtime/lead-realtime.gateway", "LeadRealtimeGateway");
+const SalesResponsibleController = klass("modules/lead/api/sales-responsible.controller", "SalesResponsibleController");
+const SalesResponsibleService = klass("modules/lead/service/sales-responsible.service", "SalesResponsibleService");
+const NotificationController = klass("modules/lead/api/notification.controller", "NotificationController");
+const LeadNotificationService = klass("modules/lead/service/lead-notification.service", "LeadNotificationService");
 const AdminController = klass("modules/admin/admin.controller", "AdminController");
 const AdminService = klass("modules/admin/admin.service", "AdminService");
 const FinanceService = klass("modules/admin/finance.service", "FinanceService");
@@ -164,7 +168,7 @@ before(async () => {
   Logger.overrideLogger(false);
   process.env.JWT_SECRET = secret;
   await prisma.$connect();
-  for (const code of ["ADMIN", "EXPERT", "SALES_MANAGER", "STUDENT"]) await prisma.role.upsert({ where: { code }, create: { code, name: code }, update: {} });
+  for (const code of ["ADMIN", "EXPERT", "SALES_MANAGER", "SALES_DIRECTOR", "STUDENT"]) await prisma.role.upsert({ where: { code }, create: { code, name: code }, update: {} });
   const contractPermission = await prisma.permission.upsert({
     where: { code: "EXPERT_LEAD_CALLS_RESPOND" },
     create: { code: "EXPERT_LEAD_CALLS_RESPOND", name: "Expert contract management" },
@@ -205,13 +209,15 @@ before(async () => {
   // Suppress only the eager wake to test a crash between database commit and dispatch; scheduled recovery remains real.
   const service = new ContractService(repo, {}, { enqueue() {} }, {}, { logEvent: async () => {} }, gateways[0]);
   const module = await Test.createTestingModule({
-    controllers: [ExpertContractController, LeadController, AdminController],
+    controllers: [ExpertContractController, LeadController, AdminController, SalesResponsibleController, NotificationController],
     providers: [
       { provide: ContractService, useValue: service },
       { provide: LeadService, useValue: new LeadService(Object.assign(new LeadRepository(), { prisma }), ingestion, gateways[0]) },
       { provide: ExistsValidator, useValue: new ExistsValidator(prisma) },
       { provide: PrismaService, useValue: prisma },
       { provide: LeadRealtimeGateway, useValue: gateways[0] },
+      { provide: SalesResponsibleService, useValue: new SalesResponsibleService(prisma, gateways[0], wazzupOff) },
+      { provide: LeadNotificationService, useValue: new LeadNotificationService(prisma, queue) },
       { provide: FinanceService, useValue: {} },
       { provide: AdminService, useValue: new AdminService(prisma, {}, {}, gateways[0], wazzupOff) },
     ],
@@ -275,6 +281,121 @@ test("role change through HTTP revokes old Sales rooms across servers", async ()
   assert(!replacement.socket.rooms.has("sales:unassigned"));
 });
 
+for (const [role, permission] of [
+  ["SALES_MANAGER", "SALES_LEADS_READ_UNASSIGNED"],
+  ["EXPERT", "EXPERT_LEAD_CALLS_RESPOND"],
+  ["SALES_DIRECTOR", "SALES_SLA_REVIEW"],
+]) {
+  test(`soft-deleted ${permission} revokes real WebSocket access on both servers`, async () => {
+    const target = await user(role);
+    const connections = await Promise.all([connectSales(target.id, 0), connectSales(target.id, 1)]);
+    assert(connections.every(({ socket }) => socket.connected));
+    try {
+      await prisma.permission.update({ where: { code: permission }, data: { deletedAt: new Date() } });
+      await Promise.all(gateways.map(gateway => gateway.revalidateSessions()));
+      assert(connections.every(({ socket }) => !socket.connected));
+      const denied = await Promise.all([connectSales(target.id, 0), connectSales(target.id, 1)]);
+      assert(denied.every(({ socket }) => !socket.connected));
+      await prisma.permission.update({ where: { code: permission }, data: { deletedAt: null } });
+      const restored = await connectSales(target.id, 1);
+      assert(restored.socket.connected);
+    } finally {
+      await prisma.permission.update({ where: { code: permission }, data: { deletedAt: null } });
+    }
+  });
+}
+
+test("soft-deleted management permission preserves permitted read-only WebSocket access", async () => {
+  const target = await user("SALES_MANAGER");
+  const connections = await Promise.all([connectSales(target.id, 0), connectSales(target.id, 1)]);
+  try {
+    await prisma.permission.update({ where: { code: "SALES_LEADS_MANAGE_OWN" }, data: { deletedAt: new Date() } });
+    await Promise.all(gateways.map(gateway => gateway.revalidateSessions()));
+    assert(connections.every(({ socket }) => socket.connected));
+  } finally {
+    await prisma.permission.update({ where: { code: "SALES_LEADS_MANAGE_OWN" }, data: { deletedAt: null } });
+  }
+});
+
+test("Sales reassignment delivers one private notice and limits queued WebSocket snapshots on both servers", async () => {
+  const director = await user("SALES_DIRECTOR");
+  const previous = await user("SALES_MANAGER");
+  const next = await user("SALES_MANAGER");
+  const details = { displayName: `private-family-${runId}`, phoneNumber: "+77074445566" };
+  const deal = await prisma.lead.create({ data: { ...details, assignedSalesManagerId: previous.id, acceptedAt: new Date() } });
+  const history = await prisma.notificationLog.create({
+    data: {
+      leadId: deal.id,
+      userId: previous.id,
+      channel: "IN_APP",
+      type: "LEAD_CALLBACK_REMINDER",
+      status: "SENT",
+      content: "",
+      scheduledFor: new Date(),
+      metadata: { params: { leadName: details.displayName } },
+    },
+  });
+  const local = await connectSales(previous.id, 0);
+  const remote = await connectSales(previous.id, 1);
+  const recipient = await connectSales(next.id, 1);
+  const unrelated = await connectSales(sales, 1);
+  const body = { expectedManagerId: previous.id, managerId: next.id, requestId: randomUUID() };
+  const reassign = () => request(app.getHttpServer()).patch(`/sales/leads/${deal.id}/responsible`).set("Authorization", auth(director.id)).send(body);
+  assert.equal((await reassign().expect(200)).body.changed, true);
+  assert.equal((await reassign().expect(200)).body.changed, false);
+
+  // Model a publisher that committed before the change but was delayed before dispatch.
+  gateways[0].emitLeadUpdated(previous.id, deal);
+  gateways[0].emitLeadAccepted(deal.id, previous.id, deal);
+  gateways[0].emitExpertCallUpdated(expert, previous.id, { id: 42, leadId: deal.id, lead: details, questionnaire: details });
+  gateways[0].emitNotification(previous.id, history);
+  // A trailing event on the same connection bounds assertions about earlier packets.
+  const boundary = 2_147_483_647;
+  for (const id of [previous.id, next.id, sales]) gateways[0].emitLeadUpdated(id, { id: boundary });
+  const seen = [local, remote, recipient, unrelated];
+  await until(async () => seen.every(connection => connection.packets.includes(`42/sales,["lead.updated",{"id":${boundary}}]`)));
+
+  for (const connection of [local, remote]) {
+    assert(connection.socket.connected);
+    assert(connection.packets.includes(`42/sales,["lead.updated",{"id":${deal.id}}]`));
+    assert(connection.packets.includes(`42/sales,["expert-call.updated",{"id":42,"leadId":${deal.id}}]`));
+    assert(!connection.packets.some(packet => packet.includes(details.displayName) || packet.includes(details.phoneNumber)));
+    assert(!connection.packets.some(packet => packet.includes("LEAD_RESPONSIBLE_ASSIGNED")));
+  }
+  const notices = recipient.packets.filter(packet => packet.includes("LEAD_RESPONSIBLE_ASSIGNED"));
+  assert.equal(notices.length, 1);
+  const [, notice] = JSON.parse(notices[0].slice("42/sales,".length));
+  assert.deepEqual(notice.params, { leadId: deal.id, transferredTaskCount: 0, overdueTaskCount: 0 });
+  assert(!unrelated.packets.some(packet => packet.includes("LEAD_RESPONSIBLE_ASSIGNED")));
+});
+
+test("Sales notification REST keeps history while hiding metadata for a former deal owner", async () => {
+  const director = await user("SALES_DIRECTOR");
+  const previous = await user("SALES_MANAGER");
+  const next = await user("SALES_MANAGER");
+  const deal = await prisma.lead.create({ data: { assignedSalesManagerId: previous.id } });
+  const metadata = { params: { leadName: "Private family" } };
+  const original = await prisma.notificationLog.create({
+    data: { userId: previous.id, leadId: deal.id, channel: "IN_APP", status: "SENT", content: "", scheduledFor: new Date(), type: "LEAD_FOLLOW_UP", metadata },
+  });
+  const list = (id: number) => request(app.getHttpServer()).get("/notifications").set("Authorization", auth(id)).expect(200);
+  assert.deepEqual((await list(previous.id)).body.data[0].metadata, metadata);
+  await request(app.getHttpServer())
+    .patch(`/sales/leads/${deal.id}/responsible`)
+    .set("Authorization", auth(director.id))
+    .send({ expectedManagerId: previous.id, managerId: next.id, requestId: randomUUID() })
+    .expect(200);
+  const history = (await list(previous.id)).body.data;
+  assert.equal(history.length, 1);
+  assert.equal(history[0].id, original.id);
+  assert.equal(history[0].metadata, null);
+  assert.equal(history[0].params, null);
+  const read = await request(app.getHttpServer()).patch(`/notifications/${original.id}/read`).set("Authorization", auth(previous.id)).expect(200);
+  assert.equal(read.body.metadata, null);
+  assert.deepEqual((await prisma.notificationLog.findUniqueOrThrow({ where: { id: original.id } })).metadata, metadata);
+  assert.deepEqual((await list(next.id)).body.data[0].params, { leadId: deal.id, transferredTaskCount: 0, overdueTaskCount: 0 });
+});
+
 test("legacy contact form emits creation and counter events once after persistence", async () => {
   const connected = await connectSales(sales);
   const response = await request(app.getHttpServer())
@@ -301,19 +422,19 @@ for (const crm of [true, false]) {
   test(`partial contract dates are validated against stored dates (${crm ? "CRM" : "legacy"})`, async () => {
     const { contract } = await fixture(crm);
     const patch = (body: object) => request(app.getHttpServer()).patch(`/contracts/${contract.id}/meta`).set("Authorization", auth(expert)).send(body);
-    await patch({ serviceEndDate: "2026-09-01T00:00:00Z" }).expect(400);
-    await patch({ serviceStartDate: "2027-11-01T00:00:00Z" }).expect(400);
-    await patch({ serviceEndDate: "2026-10-01T00:00:00Z" }).expect(400);
+    await patch({ serviceEndDate: "2026-09-01T00:00:00Z" }).expect(crm ? 403 : 400);
+    await patch({ serviceStartDate: "2027-11-01T00:00:00Z" }).expect(crm ? 403 : 400);
+    await patch({ serviceEndDate: "2026-10-01T00:00:00Z" }).expect(crm ? 403 : 400);
     const stored = await prisma.contract.findUniqueOrThrow({ where: { id: contract.id } });
     assert.equal(+stored.serviceStartDate!, +contract.serviceStartDate!);
     assert.equal(+stored.serviceEndDate!, +contract.serviceEndDate!);
-    await patch({ serviceStartDate: "2028-01-01T00:00:00Z", serviceEndDate: "2029-01-01T00:00:00Z" }).expect(200);
-    await patch({ price: 1500000 }).expect(200);
+    await patch({ serviceStartDate: "2028-01-01T00:00:00Z", serviceEndDate: "2029-01-01T00:00:00Z" }).expect(crm ? 403 : 200);
+    await patch({ price: 1500000 }).expect(crm ? 403 : 200);
   });
 }
 
 test("concurrent individually valid partial date updates cannot commit an invalid pair", async () => {
-  const { contract } = await fixture();
+  const { contract } = await fixture(false);
   const results = await Promise.allSettled([
     repo.updateMeta(contract.id, { serviceStartDate: new Date("2027-06-01Z") }, expert),
     repo.updateMeta(contract.id, { serviceEndDate: new Date("2027-01-01Z") }, expert),
@@ -331,7 +452,7 @@ test("online expert signing is disabled without creating email intents", async (
 });
 
 test("SMTP failure survives a worker restart and queue loss, then recovers from PostgreSQL", async () => {
-  const { contract, student } = await fixture();
+  const { contract, student } = await fixture(false);
   await repo.expertSign(contract.id, expert);
   const [intent] = await emailRows(contract.id);
   failMail = true;
@@ -365,7 +486,7 @@ test("SMTP failure survives a worker restart and queue loss, then recovers from 
 });
 
 test("mail-intent failure rolls back the expert signature", async () => {
-  const { contract } = await fixture();
+  const { contract } = await fixture(false);
   const failing = prisma.$extends({
     query: {
       notificationLog: {
@@ -382,7 +503,7 @@ test("mail-intent failure rolls back the expert signature", async () => {
 });
 
 test("signed PDF retries independently for each recipient with support still pending", async () => {
-  const { contract, student } = await fixture();
+  const { contract, student } = await fixture(false);
   await repo.expertSign(contract.id, expert);
   await repo.studentSign(contract.id, { clientFullName: "Client", studentName: "Student", clientIin: "000000000000", clientAddress: "Test", clientPhone: "+77770000000" });
   const rows = await emailRows(contract.id),
@@ -392,8 +513,7 @@ test("signed PDF retries independently for each recipient with support still pen
   await notifications.deliver(ready.id);
   assert.equal((await prisma.notificationLog.findUniqueOrThrow({ where: { id: ready.id } })).status, "CANCELLED");
   assert.equal(await prisma.studentPackage.count({ where: { studentId: student.id } }), 0);
-  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { contractId: contract.id } })).status, "CONTRACT_PENDING");
-  assert.equal(await repo.markPaidForStudent(student.id), 0);
+  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: contract.id } })).supportStartedAt, null);
   failPdf = true;
   await assert.rejects(notifications.deliver(copies[0].id), /PDF outage/);
   failPdf = false;
@@ -417,7 +537,7 @@ test("concurrent legacy signatures do not create duplicate delivery intents", as
 });
 
 test("Nest startup registers contract recovery and the real processor delivers committed mail", async () => {
-  const { contract, student } = await fixture();
+  const { contract, student } = await fixture(false);
   await repo.expertSign(contract.id, expert);
   const [intent] = await emailRows(contract.id);
   const schedulers = Reflect.getMetadata(MODULE_METADATA.IMPORTS, AppModule).filter((entry: { module?: unknown }) => entry?.module === ScheduleModule);

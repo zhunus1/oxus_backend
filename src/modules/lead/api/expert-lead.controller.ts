@@ -1,4 +1,4 @@
-import { leadPrepareResponse, leadSignatureResponse, leadConfirmResponse, leadDetailResponse, manualConflictResponse } from "src/common/openapi/flow-responses";
+import { leadDetailResponse, manualConflictResponse } from "src/common/openapi/flow-responses";
 import { LeadStudentInvitationService } from "../service/lead-student-invitation.service";
 import { Body, Controller, Get, Param, ParseIntPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from "@nestjs/swagger";
@@ -13,8 +13,6 @@ import { LeadContractService } from "../service/lead-contract.service";
 import { LeadGuestMeetingService } from "../service/lead-guest-meeting.service";
 import { ExpertFollowUpDto, ExpertQuestionnaireDto } from "./dto/sales/sales-v2.dto";
 import { ExpertLeadFiltersDto, ExpertLeadQueryDto } from "./dto/sales/expert-lead-query.dto";
-import { PrepareLeadContractDto } from "./dto/sales/prepare-lead-contract.dto";
-import { ConfirmManualContractDto, RecordContractSignatureDto } from "src/modules/contract/api/dto/manual-contract.dto";
 /** Exposes assigned-lead workflows to authenticated experts with lead-call permission. */
 @ApiTags("Expert Leads")
 @ApiBearerAuth()
@@ -61,30 +59,28 @@ export class ExpertLeadController {
   @Post(":id/follow-up") followUp(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: ExpertFollowUpDto) {
     return this.leads.followUp(req.user.id, id, dto);
   }
-  /** Saves a pre-account draft and moves the lead to signing. */
-  @ApiResponse({ status: 201, schema: leadPrepareResponse })
-  @ApiResponse({ status: 409, schema: manualConflictResponse, description: "Business conflict; inspect code when present" })
   @Post(":id/contract")
-  contract(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: PrepareLeadContractDto) {
-    return this.contracts.prepare(req.user.id, id, dto);
+  @ApiResponse({ status: 403, description: "Contract preparation requires the assigned preparer" })
+  contract() {
+    return this.contracts.legacyMutation();
   }
-  @ApiResponse({ status: 200, schema: leadPrepareResponse })
-  @ApiResponse({ status: 409, schema: manualConflictResponse, description: "Business conflict; inspect code when present" })
+
   @Patch(":id/contract")
-  updateContract(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: PrepareLeadContractDto) {
-    return this.contracts.prepare(req.user.id, id, dto, true);
+  @ApiResponse({ status: 403, description: "Contract preparation requires the assigned preparer" })
+  updateContract() {
+    return this.contracts.legacyMutation();
   }
-  @ApiResponse({ status: 201, schema: leadSignatureResponse })
-  @ApiResponse({ status: 409, schema: manualConflictResponse, description: "Business conflict; inspect code when present" })
+
   @Post(":id/contract/signature")
-  signature(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: RecordContractSignatureDto) {
-    return this.contracts.recordSignature(req.user.id, id, dto);
+  @ApiResponse({ status: 403, description: "Use the authorized Sales signature workflow" })
+  signature() {
+    return this.contracts.legacyMutation();
   }
-  @ApiResponse({ status: 201, schema: leadConfirmResponse })
-  @ApiResponse({ status: 409, schema: manualConflictResponse, description: "Business conflict; inspect code when present" })
+
   @Post(":id/contract/confirm")
-  confirmContract(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: ConfirmManualContractDto) {
-    return this.contracts.confirm(req.user.id, id, dto);
+  @ApiResponse({ status: 403, description: "Use the separate Sales signature and payment workflows" })
+  confirmContract() {
+    return this.contracts.legacyMutation();
   }
   /** Requests another activation email for the student linked to this expert lead. */
   @Post(":id/student-invitation/resend") resend(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {

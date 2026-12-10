@@ -1,23 +1,32 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import * as bcrypt from "bcrypt";
 import { PrismaService } from "src/database/prisma.service";
 import { Prisma } from "generated/prisma/client";
-import type { Lead } from "generated/prisma/client";
+import type { Lead, LeadContractSigningParty } from "generated/prisma/client";
 import { PrepareLeadContractDto } from "../api/dto/sales/prepare-lead-contract.dto";
-import { ConfirmManualContractDto, RecordContractSignatureDto } from "src/modules/contract/api/dto/manual-contract.dto";
-import { confirmManualContract, manualContractRead } from "src/modules/contract/domain/manual-contract-confirmation";
-import { commercialTerms, pastPaymentDate } from "src/modules/contract/domain/manual-contract";
+import { manualContractRead } from "src/modules/contract/domain/manual-contract-confirmation";
+import { contractJourneyMilestone } from "src/modules/contract/domain/contract-journey";
+import { USER_JOURNEY_EVENT } from "src/modules/user-journey/user-journey.constants";
+import type { SalesContractSignatureDto } from "../api/dto/sales/sales-contract-authorization.dto";
+import { salesCommercialLead } from "../domain/sales-commercial-access";
+import { confirmedDealPayments, confirmedLeadReceipt, recordSalesPaymentJourney } from "../domain/sales-payment-receipts";
+import { installmentSchedule, pastPaymentDate } from "src/modules/contract/domain/manual-contract";
 import { normalizePhoneNumber } from "../domain/phone-number";
+import { requireApprovedContractFile } from "../domain/lead-contract-file";
 import { leadTransaction } from "../domain/lead-transaction";
 import { leadStatusUpdate } from "../domain/lead-status";
-import { cancelConsultationWork } from "../domain/consultation-tasks";
-import { assertContractAccess, contractActor } from "src/modules/contract/domain/contract-access";
+import { requireContractPreparer, requireHeldConsultationForContract, salesDraftCommercialTerms, unsignedContractLead } from "../domain/sales-contract-preparation";
 import { lockStudentWithoutContract } from "src/modules/contract/domain/contract-creation";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 import { LeadStudentInvitationService } from "./lead-student-invitation.service";
 
-/** Holds identity and contract terms without creating an account until manual confirmation. */
+function fullName(person: { firstname: string; lastname: string; middlename?: string | null }) {
+  return [person.lastname, person.firstname, person.middlename].filter(Boolean).join(" ");
+}
+
+/** Holds contract terms until both parties have signed the approved file. */
 @Injectable()
 export class LeadContractService {
   constructor(
@@ -26,12 +35,11 @@ export class LeadContractService {
     private readonly invitations: LeadStudentInvitationService,
   ) {}
 
-  async prepare(expertId: number, leadId: number, dto: PrepareLeadContractDto, replace = false) {
+  async prepareAssigned(actorId: number, leadId: number, dto: PrepareLeadContractDto) {
     const phone = normalizePhoneNumber(dto.phone);
     if (!phone || !dto.firstname.trim() || !dto.lastname.trim()) throw new BadRequestException("Student name and valid phone are required");
     if (dto.serviceStartDate && dto.serviceEndDate && new Date(dto.serviceEndDate) <= new Date(dto.serviceStartDate))
       throw new BadRequestException("Service end must follow start");
-    const terms = commercialTerms(dto.price, dto.currency, dto.subscriptionTier, dto.paymentType, dto.installmentCount);
     const parent = dto.parent
       ? {
           ...dto.parent,
@@ -42,149 +50,142 @@ export class LeadContractService {
         }
       : undefined;
     if (parent && (!parent.firstname || !parent.lastname || (dto.parent?.phone && !parent.phone))) throw new BadRequestException("Valid parent name and phone are required");
-    const data = JSON.parse(
-      JSON.stringify({
-        ...dto,
-        ...terms,
-        phone,
-        email: dto.email.trim().toLowerCase(),
-        firstname: dto.firstname.trim(),
-        lastname: dto.lastname.trim(),
-        middlename: dto.middlename?.trim() || null,
-        parent,
-      }),
-    ) as Prisma.InputJsonObject;
     const result = await leadTransaction(this.prisma, async tx => {
-      const lead = await this.owned(tx, expertId, leadId);
-      if (lead.contractId) {
-        await assertContractAccess(tx, lead.contractId, expertId, "manage");
-        if (replace) throw new ConflictException("Use contract metadata for an existing contract");
-        const contract = await tx.contract.findUniqueOrThrow({ where: { id: lead.contractId }, ...manualContractRead });
-        const invitation = await tx.leadStudentInvitation.findUnique({ where: { userId: contract.studentId }, select: { id: true } });
-        return { lead, contract, draft: null, invitationRequired: !!invitation };
-      }
+      await requireContractPreparer(tx, actorId);
+      const lead = await tx.lead.findFirst({ where: { id: leadId, contractPreparerId: actorId, ...unsignedContractLead } });
+      if (!lead) throw new NotFoundException("Assigned contract preparation not found");
       const previous = await tx.leadContractDraft.findUnique({ where: { leadId } });
-      if (previous && !replace) return { lead, contract: null, draft: previous, invitationRequired: false };
-      if (previous?.signedAt) throw new ConflictException("Signed terms cannot be changed");
-      if (!["CALL_SCHEDULED", "OFFICE_INVITED", "RECALL", ...(previous ? ["CONTRACT_PENDING"] : [])].includes(lead.status))
-        throw new ConflictException("Lead is not ready for a contract");
       if (lead.role === "parent" && !parent) throw new BadRequestException("Separate parent identity is required for a parent lead");
-      if (await tx.leadExpertCall.findFirst({ where: { leadId, status: "REQUESTED" }, select: { id: true } }))
-        throw new ConflictException("Confirm the consultation before preparing a contract");
-      if (!(await tx.consultantProfile.findUnique({ where: { userId: expertId } }))) throw new BadRequestException("Expert profile is required");
-      const draft = await tx.leadContractDraft.upsert({ where: { leadId }, create: { leadId, data }, update: { data } });
-      const calls = await tx.leadExpertCall.findMany({ where: { leadId, status: { in: ["REQUESTED", "CONFIRMED"] } }, select: { id: true, meetingId: true } });
-      await tx.leadExpertCall.updateMany({
-        where: { id: { in: calls.map(c => c.id) } },
-        data: { status: "COMPLETED", outcome: "CONTRACT", completedAt: new Date(), questionnaire: lead.expertQuestionnaire ?? Prisma.JsonNull },
+      await requireHeldConsultationForContract(tx, leadId);
+      const { terms } = await salesDraftCommercialTerms(tx, lead, dto);
+      const data = JSON.parse(
+        JSON.stringify({
+          ...dto,
+          ...terms,
+          phone,
+          email: dto.email.trim().toLowerCase(),
+          firstname: dto.firstname.trim(),
+          lastname: dto.lastname.trim(),
+          middlename: dto.middlename?.trim() || null,
+          parent,
+        }),
+      ) as Prisma.InputJsonObject;
+      if (previous?.reviewRequired && isDeepStrictEqual(previous.data, data)) return { lead, draft: previous, changed: false };
+      const draft = await tx.leadContractDraft.upsert({
+        where: { leadId },
+        create: { leadId, data, reviewRequired: true },
+        update: { data, reviewRequired: true, revision: { increment: 1 }, reviewFileId: null },
       });
-      await tx.meeting.updateMany({ where: { id: { in: calls.flatMap(c => (c.meetingId ? [c.meetingId] : [])) } }, data: { status: "COMPLETED" } });
-      await cancelConsultationWork(
-        tx,
-        leadId,
-        calls.map(call => call.id),
-        new Date(),
-      );
       await tx.leadCallback.updateMany({ where: { leadId, status: "SCHEDULED" }, data: { status: "CANCELLED", cancelledAt: new Date() } });
-      await tx.notificationLog.updateMany({ where: { leadId, status: "PENDING" }, data: { status: "CANCELLED" } });
+      await tx.notificationLog.updateMany({ where: { leadId, type: "LEAD_CALLBACK_REMINDER", status: "PENDING" }, data: { status: "CANCELLED" } });
       const updated = await tx.lead.update({ where: { id: leadId }, data: { ...leadStatusUpdate(lead.status, "CONTRACT_PENDING"), callbackReason: null } });
-      await tx.leadActivity.create({ data: { leadId, actorUserId: expertId, type: previous ? "CONTRACT_DRAFT_UPDATED" : "CONTRACT_PREPARED", metadata: { manual: true } } });
-      return { lead: updated, contract: null, draft, invitationRequired: false };
+      await tx.leadActivity.create({
+        data: { leadId, actorUserId: actorId, type: previous ? "CONTRACT_DRAFT_UPDATED" : "CONTRACT_PREPARED", metadata: { manual: true } },
+      });
+      return { lead: updated, draft, changed: true };
     });
-    this.changed(result.lead);
-    return result;
+    if (result.changed) this.changed(result.lead);
+    return { leadId, draft: result.draft };
   }
 
-  async recordSignature(expertId: number, leadId: number, dto: RecordContractSignatureDto) {
+  legacyMutation(): never {
+    throw new ForbiddenException("Use the authorized Sales contract workflow");
+  }
+
+  signatures(actorId: number, leadId: number, party: LeadContractSigningParty) {
+    return leadTransaction(this.prisma, async tx => {
+      const lead = await salesCommercialLead(tx, actorId, leadId, party);
+      const fileId = lead.contractDraft?.reviewFileId;
+      const signatures = fileId ? await tx.leadContractSignature.findMany({ where: { fileId }, orderBy: { party: "asc" } }) : [];
+      return { leadId, contractId: lead.contractId, signatures };
+    });
+  }
+
+  async sign(actorId: number, leadId: number, party: LeadContractSigningParty, dto: SalesContractSignatureDto) {
     const signedAt = pastPaymentDate(dto.signedAt, "signedAt");
+    const evidenceReference = dto.evidenceReference?.trim();
+    if (!evidenceReference || evidenceReference.length > 255 || !["IN_OFFICE", "APPROVED_REMOTE"].includes(dto.method)) {
+      throw new BadRequestException("Provide the signing method and a reference to the signed evidence");
+    }
+    let password: string | undefined;
     const result = await leadTransaction(this.prisma, async tx => {
-      const lead = await this.owned(tx, expertId, leadId);
-      if (lead.status !== "CONTRACT_PENDING" || lead.contractId) throw new ConflictException("Use the manual signature endpoint for existing contracts");
-      const draft = await tx.leadContractDraft.findUnique({ where: { leadId } });
-      if (!draft) throw new ConflictException("Prepare the contract first");
-      if (draft.signedAt?.getTime() === signedAt.getTime()) return { lead, draft };
-      if (!draft.signedAt) {
-        const terms = draft.data as unknown as PrepareLeadContractDto;
-        commercialTerms(terms.price, terms.currency, terms.subscriptionTier, terms.paymentType, terms.installmentCount);
-      }
-      await tx.leadActivity.create({ data: { leadId, actorUserId: expertId, type: "CONTRACT_MANUAL_SIGNATURE", metadata: { signedAt: dto.signedAt } } });
-      return { lead, draft: await tx.leadContractDraft.update({ where: { leadId }, data: { signedAt } }) };
-    });
-    this.changed(result.lead);
-    return result;
-  }
-
-  async confirm(expertId: number, leadId: number, dto: ConfirmManualContractDto) {
-    // Hash outside the retryable database transaction.
-    const password = await bcrypt.hash(randomBytes(32).toString("base64url"), 12);
-    const result = await leadTransaction(this.prisma, async tx => {
-      const lead = await this.owned(tx, expertId, leadId);
-      let contractId = lead.contractId;
-      let invitationRequired = false;
-      let signedAt = dto.signedAt;
-      if (!contractId) {
-        if (lead.status !== "CONTRACT_PENDING") throw new ConflictException("Lead is not awaiting signing");
-        const draft = await tx.leadContractDraft.findUnique({ where: { leadId } });
-        if (!draft) throw new ConflictException("Prepare the contract first");
-        signedAt = signedAt ?? draft.signedAt?.toISOString();
-        if (!signedAt) throw new BadRequestException("Confirm the manual signature first");
-        const terms = draft.data as unknown as PrepareLeadContractDto;
-        // Persisted signed terms stay binding; a signature supplied with this request
-        // must not lift the three-payment limit for an unsigned draft.
-        const preserveSignedTerms = Boolean(draft.signedAt);
-        const validatedTerms = commercialTerms(
-          terms.price,
-          terms.currency,
-          terms.subscriptionTier,
-          terms.paymentType,
-          terms.installmentCount,
-          preserveSignedTerms,
-          preserveSignedTerms,
-        );
-        const expert = await tx.consultantProfile.findUniqueOrThrow({ where: { userId: expertId } });
-        const { student, reused } = await this.createStudent(tx, lead, { ...terms, existingStudentId: dto.existingStudentId ?? terms.existingStudentId }, expert.id, password);
-        const fullName = (person: { firstname: string; lastname: string; middlename?: string | null }) =>
-          [person.lastname, person.firstname, person.middlename].filter(Boolean).join(" ");
-        await lockStudentWithoutContract(tx, student.id);
-        const contract = await tx.contract.create({
-          data: {
-            studentId: student.id,
-            contractNumber: `OXUS-${new Date().getFullYear()}-CRM-${String(leadId).padStart(6, "0")}`,
-            status: "PENDING_EXPERT",
-            subscriptionTier: terms.subscriptionTier,
-            price: terms.price,
-            currency: terms.currency,
-            ...validatedTerms,
-            partyDetails: draft.data as Prisma.InputJsonObject,
-            studentName: fullName(terms),
-            clientFullName: fullName(terms.parent ?? terms),
-            clientPhone: terms.parent?.phone ?? (terms.parent ? lead.phoneNumber : terms.phone),
-            serviceStartDate: terms.serviceStartDate ? new Date(terms.serviceStartDate) : undefined,
-            serviceEndDate: terms.serviceEndDate ? new Date(terms.serviceEndDate) : undefined,
-          },
-        });
-        contractId = contract.id;
-        await tx.lead.update({ where: { id: leadId }, data: { contractId } });
-        if (!reused) {
-          await tx.leadStudentInvitation.create({ data: { userId: student.id, expiresAt: new Date(Date.now() + 7 * 86400_000) } });
-          invitationRequired = true;
+      const lead = await salesCommercialLead(tx, actorId, leadId, party);
+      const draft = lead.contractDraft;
+      if (!draft || draft.revision !== dto.revision || draft.reviewFileId !== dto.fileId) throw new ConflictException("Select the current approved contract PDF");
+      const { id: fileId, reviewedAt } = await requireApprovedContractFile(tx, draft);
+      if (!reviewedAt || signedAt < reviewedAt) throw new ConflictException("The signature cannot precede approval of this PDF");
+      const previous = await tx.leadContractSignature.findUnique({ where: { fileId_party: { fileId, party } } });
+      if (previous) {
+        if (previous.signedAt.getTime() !== signedAt.getTime() || previous.evidenceReference !== evidenceReference || previous.method !== dto.method) {
+          throw new ConflictException("This party has already signed with different evidence");
         }
-        await tx.leadContractDraft.update({ where: { leadId }, data: { signedAt: pastPaymentDate(signedAt, "signedAt") } });
+        return { lead, signature: previous, contractId: lead.contractId, changed: false, invitationRequired: false };
       }
-      const contract = await confirmManualContract(tx, contractId, expertId, { ...dto, signedAt });
-      if (!invitationRequired) invitationRequired = !!(await tx.leadStudentInvitation.findUnique({ where: { userId: contract.studentId } }));
-      return { lead: await tx.lead.findUniqueOrThrow({ where: { id: leadId } }), contract, invitationRequired };
+      if (lead.contractId || lead.status !== "CONTRACT_PENDING" || lead.salesStage === "CLOSED_LOST") throw new ConflictException("Deal is not awaiting signing");
+      const other = await tx.leadContractSignature.findUnique({ where: { fileId_party: { fileId, party: party === "COMPANY" ? "CLIENT" : "COMPANY" } } });
+      if (draft.signedAt && !other) throw new ConflictException("Historical signature requires document reconciliation");
+      const terms = draft.data as unknown as PrepareLeadContractDto;
+      const { terms: validated, schedule } = await salesDraftCommercialTerms(tx, lead, terms);
+      const signature = await tx.leadContractSignature.create({ data: { fileId, party, actorId, signedAt, method: dto.method, evidenceReference } });
+      if (!draft.signedAt) await tx.leadContractDraft.update({ where: { leadId }, data: { signedAt } });
+      await tx.leadActivity.create({
+        data: {
+          leadId,
+          actorUserId: actorId,
+          type: "CONTRACT_PARTY_SIGNED",
+          metadata: { fileId, revision: draft.revision, party, method: dto.method, signedAt: signedAt.toISOString() },
+        },
+      });
+      if (!other) return { lead, signature, contractId: null, changed: true, invitationRequired: false };
+      const client = party === "CLIENT" ? signature : other;
+      const company = party === "COMPANY" ? signature : other;
+      const expert = lead.assignedExpertUserId && (await tx.consultantProfile.findUnique({ where: { userId: lead.assignedExpertUserId } }));
+      if (!expert) throw new ConflictException("The deal requires an assigned expert profile");
+      password ??= await bcrypt.hash(randomBytes(32).toString("base64url"), 12);
+      const { student, reused } = await this.createStudent(tx, lead, { ...terms, existingStudentId: dto.existingStudentId ?? terms.existingStudentId }, expert.id, password);
+      await lockStudentWithoutContract(tx, student.id);
+      const now = new Date();
+      const receipts = await confirmedDealPayments(tx, leadId, terms.currency, now);
+      const plan = schedule ?? (receipts.firstPaidAt ? installmentSchedule(terms.price, validated.installmentCount, receipts.firstPaidAt) : null);
+      const contract = await tx.contract.create({
+        data: {
+          studentId: student.id,
+          contractNumber: `OXUS-${new Intl.DateTimeFormat("en", { year: "numeric", timeZone: "Asia/Almaty" }).format(now)}-CRM-${String(leadId).padStart(6, "0")}`,
+          status: receipts.amount.gte(terms.price) ? "PAID" : "SIGNED",
+          ...validated,
+          subscriptionTier: terms.subscriptionTier,
+          price: terms.price,
+          currency: terms.currency,
+          partyDetails: draft.data as Prisma.InputJsonObject,
+          studentName: fullName(terms),
+          clientFullName: fullName(terms.parent ?? terms),
+          clientPhone: terms.parent?.phone ?? (terms.parent ? lead.phoneNumber : terms.phone),
+          serviceStartDate: terms.serviceStartDate ? new Date(terms.serviceStartDate) : undefined,
+          serviceEndDate: terms.serviceEndDate ? new Date(terms.serviceEndDate) : undefined,
+          studentSignedAt: client.signedAt,
+          expertSignedAt: company.signedAt,
+          signedByUserId: company.actorId,
+          paidAt: receipts.amount.gte(terms.price) ? receipts.paidAt : null,
+          ...(plan && { installments: { create: plan } }),
+        },
+        ...manualContractRead,
+      });
+      await tx.lead.update({ where: { id: leadId }, data: { contractId: contract.id } });
+      const completedAt = client.signedAt > company.signedAt ? client.signedAt : company.signedAt;
+      await contractJourneyMilestone(tx, student.id, USER_JOURNEY_EVENT.CONTRACT_SIGNED, completedAt, { contractId: contract.id, fileId });
+      if (receipts.firstPaidAt) {
+        const paid = await tx.leadPaymentReceipt.findMany({
+          where: { leadId, currency: contract.currency, ...confirmedLeadReceipt(now) },
+          orderBy: [{ paidAt: "asc" }, { id: "asc" }],
+        });
+        for (const receipt of paid) await recordSalesPaymentJourney(tx, contract, receipt);
+      }
+      if (!reused) await tx.leadStudentInvitation.create({ data: { userId: student.id, expiresAt: new Date(now.getTime() + 7 * 86400_000) } });
+      return { lead, signature, contractId: contract.id, changed: true, invitationRequired: !reused };
     });
     if (result.invitationRequired) await this.invitations.enqueue();
-    this.changed(result.lead);
-    return result;
-  }
-
-  private async owned(tx: Prisma.TransactionClient, expertId: number, id: number) {
-    await contractActor(tx, expertId, "manage");
-    const lead = await tx.lead.findFirst({ where: { id, assignedExpertUserId: expertId, deletedAt: null } });
-    if (!lead) throw new NotFoundException("Lead not found");
-    return lead;
+    if (result.changed) this.changed({ ...result.lead, contractId: result.contractId });
+    return { leadId, signature: result.signature, contractId: result.contractId };
   }
 
   private changed(lead: Lead) {

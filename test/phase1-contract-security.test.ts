@@ -15,11 +15,16 @@ import { Logger, ValidationPipe, type INestApplication } from "@nestjs/common";
 import request from "supertest";
 import { useContainer } from "class-validator";
 import type { PrismaService as PrismaServiceType } from "../src/database/prisma.service";
+import { approveContractFileFixture, assignedContractFixture, commercialActorFixture, finishSalesContract, heldConsultation, salesSignatureFixture } from "./sales-fixtures";
 
 const built = createRequire(resolve("package.json"));
 const klass = (path: string, name: string) => built(`./dist/src/${path}.js`)[name];
 const PrismaService = klass("database/prisma.service", "PrismaService");
 const LeadContractService = klass("modules/lead/service/lead-contract.service", "LeadContractService");
+const SalesPaymentService = klass("modules/lead/service/sales-payment.service", "SalesPaymentService");
+const SalesContractAuthorizationController = klass("modules/lead/api/sales-contract-authorization.controller", "SalesContractAuthorizationController");
+const SalesPaymentController = klass("modules/lead/api/sales-contract-authorization.controller", "SalesPaymentController");
+const SalesContractFileService = klass("modules/lead/service/sales-contract-file.service", "SalesContractFileService");
 const ExpertLeadService = klass("modules/lead/service/expert-lead.service", "ExpertLeadService");
 const ExpertLeadController = klass("modules/lead/api/expert-lead.controller", "ExpertLeadController");
 const LeadGuestMeetingService = klass("modules/lead/service/lead-guest-meeting.service", "LeadGuestMeetingService");
@@ -51,7 +56,8 @@ const originalSecret = process.env.JWT_SECRET;
 const realtime = { emitLeadUpdated() {}, emitExpertLeadUpdated() {} };
 const invitations = { async enqueue() {} };
 const contracts = new LeadContractService(prisma, realtime, invitations);
-const manual = new ManualContractService(prisma, realtime);
+const manual = new ManualContractService(prisma);
+const payments = new SalesPaymentService(prisma, realtime);
 const leads = new ExpertLeadService(prisma, realtime);
 
 const repo = Object.assign(new ContractRepository(), { prisma });
@@ -99,9 +105,18 @@ async function user(code: string) {
   if (code === "EXPERT") await prisma.consultantProfile.create({ data: { userId: user.id, isActive: true } });
   return user;
 }
+let salesManager: number;
 async function fixture(overrides = {}, parent = false) {
   const lead = await prisma.lead.create({
-    data: { assignedExpertUserId: expert, status: "RECALL", role: parent ? "parent" : "student", displayName: "Original parent name", email: `${runId}-parent@example.test` },
+    data: {
+      assignedExpertUserId: expert,
+      assignedSalesManagerId: salesManager,
+      status: "RECALL",
+      role: parent ? "parent" : "student",
+      displayName: "Original parent name",
+      email: `${runId}-parent@example.test`,
+      expertCalls: { create: heldConsultation(expert, salesManager) },
+    },
   });
   const dto = identity(overrides);
   return { lead, dto, path: `/expert/leads/${lead.id}/contract` };
@@ -113,9 +128,15 @@ function http(id: number, method: "get" | "post" | "patch", path: string) {
 }
 async function prepare(overrides = {}) {
   const f = await fixture(overrides);
-  await http(expert, "post", f.path).send(f.dto).expect(201);
+  const preparerId = await assignedContractFixture(prisma, f.lead.id, f.dto);
+  await contracts.prepareAssigned(preparerId, f.lead.id, f.dto);
+  await approveContractFileFixture(prisma, f.lead.id);
   return f;
 }
+function finish(leadId: number, amount = 1500000, existingStudentId?: number) {
+  return finishSalesContract(prisma, contracts, payments, leadId, { amount, paidAt, existingStudentId });
+}
+
 before(async () => {
   Logger.overrideLogger(false);
   process.env.JWT_SECRET = secret;
@@ -127,7 +148,9 @@ before(async () => {
     update: {},
   });
   await prisma.role.update({ where: { code: "EXPERT" }, data: { permissions: { connect: { id: permission.id } } } });
+  await prisma.role.upsert({ where: { code: "SALES_MANAGER" }, create: { code: "SALES_MANAGER", name: "Sales manager" }, update: {} });
   expert = (await user("EXPERT")).id;
+  salesManager = (await user("SALES_MANAGER")).id;
   otherExpert = (await user("EXPERT")).id;
   studentActor = (await user("STUDENT")).id;
   admin = (await user("ADMIN")).id;
@@ -137,9 +160,20 @@ before(async () => {
     return {};
   });
   const module = await Test.createTestingModule({
-    controllers: [ExpertLeadController, ManualContractController, ExpertContractController, ContractController, PaymentController, ContractScanController],
+    controllers: [
+      ExpertLeadController,
+      SalesContractAuthorizationController,
+      SalesPaymentController,
+      ManualContractController,
+      ExpertContractController,
+      ContractController,
+      PaymentController,
+      ContractScanController,
+    ],
     providers: [
       { provide: LeadContractService, useValue: contracts },
+      { provide: SalesContractFileService, useValue: {} },
+      { provide: SalesPaymentService, useValue: payments },
       { provide: ExpertLeadService, useValue: leads },
       { provide: LeadGuestMeetingService, useValue: {} },
       { provide: LeadStudentInvitationService, useValue: invitations },
@@ -272,21 +306,20 @@ test("F04: two concurrent generic POSTs cannot create two contracts for one stud
   );
 });
 
-test("F05: transfer moves read/payment/scan access to the current owner and preserves deal attribution", async () => {
+test("F05: transfer changes read access and preserves the company signature and deal attribution", async () => {
   const f = await prepare({ paymentType: "INSTALLMENT", installmentCount: 3 });
-  const result = await http(expert, "post", `${f.path}/confirm`).send({ paidAt, signedAt, amount: 500000 }).expect(201);
-  const id = result.body.contract.id;
-  const studentId = result.body.contract.studentId;
+  const { contract } = await finish(f.lead.id, 500000);
+  const { id, studentId } = contract;
   const portrait = await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: studentId } });
   const next = await prisma.consultantProfile.findUniqueOrThrow({ where: { userId: otherExpert } });
   const transfer = Object.assign(new ExpertDashboardRepository(), { prisma });
   assert.equal(await transfer.transferPortraitConsultant(portrait.id, portrait.consultantProfileId, next.id), 1);
   await http(otherExpert, "get", `/contracts/student/${studentId}`).expect(200);
   await http(expert, "get", `/contracts/student/${studentId}`).expect(403);
-  await http(otherExpert, "post", `/contracts/${id}/installments/2/confirm`).send({ paidAt: "2026-02-28T10:00:00Z", amount: 500000 }).expect(201);
+  await http(otherExpert, "post", `/contracts/${id}/installments/2/confirm`).send({ paidAt: "2026-02-28T10:00:00Z", amount: 500000 }).expect(403);
   await http(expert, "post", `/contracts/${id}/installments/3/confirm`).send({ paidAt: "2026-03-31T10:00:00Z", amount: 500000 }).expect(403);
-  await http(otherExpert, "post", `/contracts/${id}/scan`).attach("file", scanFile, { filename: "scan.pdf", contentType: "application/pdf" }).expect(201);
-  await http(otherExpert, "get", `/contracts/${id}/scan`).expect(200);
+  await http(otherExpert, "post", `/contracts/${id}/scan`).attach("file", scanFile, { filename: "scan.pdf", contentType: "application/pdf" }).expect(403);
+  await http(otherExpert, "get", `/contracts/${id}/scan`).expect(404);
   await http(expert, "get", `/contracts/${id}/scan`).expect(403);
   await http(expert, "post", `/contracts/${id}/scan`).attach("file", scanFile, { filename: "scan.pdf", contentType: "application/pdf" }).expect(403);
   await http(expert, "get", `/expert/leads/${f.lead.id}`).expect(403);
@@ -295,7 +328,7 @@ test("F05: transfer moves read/payment/scan access to the current owner and pres
   assert(!(await http(expert, "get", "/contracts").expect(200)).body.data.some((row: any) => row.id === id));
   assert((await http(otherExpert, "get", "/contracts").expect(200)).body.data.some((row: any) => row.id === id));
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: f.lead.id } })).assignedExpertUserId, expert);
-  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id } })).signedByUserId, expert);
+  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id } })).signedByUserId, contract.signedByUserId);
 });
 
 test("F06: revoking permission blocks both confirmation paths and direct domain calls", async () => {
@@ -309,7 +342,7 @@ test("F06: revoking permission blocks both confirmation paths and direct domain 
     await http(expert, "post", `/expert/leads/${lead.id}/contract/confirm`).send(body).expect(403);
     await http(expert, "post", `/contracts/${c.id}/confirm-manual`).send(body).expect(403);
     await assert.rejects(
-      () => manual.confirm(c.id, expert, body),
+      () => manual.confirmInstallment(c.id, 1, expert, body),
       (error: any) => error.status === 403,
     );
     assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).status, "CONTRACT_PENDING");
@@ -432,7 +465,7 @@ test("F02: historical SUCCESS is never re-granted; valid in-flight manual receip
   await callback(signedCallback(replay.transaction.id, { pg_payment_id: oldBody.pg_payment_id })).expect(409);
   await unchangedPayment(replay);
   const f = await prepare({ paymentType: "INSTALLMENT", installmentCount: 3 });
-  const result = await http(expert, "post", `${f.path}/confirm`).send({ paidAt, signedAt, amount: 500000 }).expect(201);
+  const result = { body: await finish(f.lead.id, 500000) };
   const transaction = await prisma.transaction.create({
     data: { userId: result.body.contract.studentId, amount: 499, currency: "USD", status: "PENDING", subscriptionTier: "EXPERT_MENTORSHIP" },
   });
@@ -440,7 +473,7 @@ test("F02: historical SUCCESS is never re-granted; valid in-flight manual receip
   await callback(body).expect(200);
   await callback(body).expect(200);
   assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: result.body.contract.id } })).status, "SIGNED");
-  assert.equal(await prisma.contractInstallment.count({ where: { contractId: result.body.contract.id, paidAt: { not: null } } }), 1);
+  assert.equal(await prisma.leadPaymentReceipt.count({ where: { leadId: f.lead.id, confirmedAt: { not: null } } }), 1);
   assert.equal(await prisma.studentPackage.count({ where: { studentId: transaction.userId } }), 0);
 });
 
@@ -456,21 +489,26 @@ test("F02: an in-flight legacy gateway payment cannot start support for a linked
   assert.equal(await prisma.studentPackage.count({ where: { studentId: f.student.id } }), 0);
 });
 
-test("F03: CRM and non-CRM owners can operate; foreign experts cannot sign, confirm or upload scans", async () => {
+test("F03: CRM and standalone read access survives while legacy commercial writes are denied", async () => {
   for (const crm of [false, true]) {
     const student = await assignedStudent();
     const c = await http(expert, "post", "/contracts").send(contractDto(student.id)).expect(201);
     if (crm) await prisma.lead.create({ data: { assignedExpertUserId: expert, status: "CONTRACT_PENDING", contractId: c.body.id } });
     await http(expert, "get", `/contracts/student/${student.id}`).expect(200);
-    await http(expert, "patch", `/contracts/${c.body.id}/meta`).send({ price: 750000 }).expect(200);
+    await http(expert, "patch", `/contracts/${c.body.id}/meta`)
+      .send({ price: 750000 })
+      .expect(crm ? 403 : 200);
     for (const operation of ["manual-signature", "confirm-manual"]) {
       await http(otherExpert, "post", `/contracts/${c.body.id}/${operation}`).send({ signedAt, paidAt, amount: 750000 }).expect(403);
     }
-    await http(expert, "post", `/contracts/${c.body.id}/manual-signature`).send({ signedAt }).expect(201);
-    await http(expert, "post", `/contracts/${c.body.id}/confirm-manual`).send({ paidAt, amount: 750000 }).expect(201);
+    await http(expert, "post", `/contracts/${c.body.id}/manual-signature`).send({ signedAt }).expect(403);
+    await http(expert, "post", `/contracts/${c.body.id}/confirm-manual`).send({ paidAt, amount: 750000 }).expect(403);
+    await prisma.contract.update({ where: { id: c.body.id }, data: { status: "SIGNED", studentSignedAt: new Date(signedAt), expertSignedAt: new Date(signedAt) } });
     await http(otherExpert, "post", `/contracts/${c.body.id}/scan`).attach("file", scanFile, { filename: "scan.pdf", contentType: "application/pdf" }).expect(403);
-    await http(expert, "post", `/contracts/${c.body.id}/scan`).attach("file", scanFile, { filename: "scan.pdf", contentType: "application/pdf" }).expect(201);
-    await http(student.id, "get", `/contracts/${c.body.id}/scan`).expect(200);
+    await http(expert, "post", `/contracts/${c.body.id}/scan`)
+      .attach("file", scanFile, { filename: "scan.pdf", contentType: "application/pdf" })
+      .expect(crm ? 403 : 201);
+    await http(student.id, "get", `/contracts/${c.body.id}/scan`).expect(crm ? 404 : 200);
     await http(otherExpert, "get", `/contracts/${c.body.id}/scan`).expect(403);
   }
 });
@@ -511,34 +549,27 @@ test("F04: automatic numbering skips a historical count+1 collision and concurre
 test("F04: generic creation and CRM confirmation share the same student invariant", async () => {
   const student = await assignedStudent();
   const f = await prepare({ firstname: student.firstname, lastname: student.lastname, email: student.email, phone: student.phoneNumber, existingStudentId: student.id });
-  const results = await Promise.all([
-    http(expert, "post", "/contracts").send(contractDto(student.id)),
-    http(expert, "post", `${f.path}/confirm`).send({ signedAt, paidAt, amount: 1500000, existingStudentId: student.id }),
-  ]);
+  const results = await Promise.allSettled([repo.create(contractDto(student.id), expert), finish(f.lead.id, 1500000, student.id)]);
   assert.equal(await prisma.contract.count({ where: { studentId: student.id } }), 1);
-  assert.equal(results.filter(r => r.status === 201).length, 1);
-  assert(
-    results.every(r => [201, 400, 409].includes(r.status)),
-    results.map(r => JSON.stringify(r.body)).join("\n"),
-  );
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
 });
 
-test("F06: ADMIN retains manual confirmation access, disabled actor and spoofed ADMIN flag are denied", async () => {
+test("F06: technical ADMIN and disabled users cannot manually confirm a contract", async () => {
   const student = await assignedStudent();
   const c = await http(expert, "post", "/contracts").send(contractDto(student.id)).expect(201);
   const body = { signedAt, paidAt, amount: 1500000 };
   await assert.rejects(
-    () => manual.confirm(c.body.id, studentActor, body, true),
+    () => manual.confirmInstallment(c.body.id, 1, studentActor, body),
     (error: any) => error.status === 403,
   );
   const disabled = await user("EXPERT");
   await prisma.user.update({ where: { id: disabled.id }, data: { deletedAt: new Date() } });
   await http(disabled.id, "post", `/contracts/${c.body.id}/confirm-manual`).send(body).expect(401);
   await assert.rejects(
-    () => manual.confirm(c.body.id, disabled.id, body),
+    () => manual.confirmInstallment(c.body.id, 1, disabled.id, body),
     (error: any) => error.status === 403,
   );
-  await http(admin, "post", `/contracts/${c.body.id}/confirm-manual`).send(body).expect(201);
+  await http(admin, "post", `/contracts/${c.body.id}/confirm-manual`).send(body).expect(403);
 });
 
 for (const revoked of ["permission", "role", "profile"] as const)
@@ -556,27 +587,34 @@ for (const revoked of ["permission", "role", "profile"] as const)
       const body = { signedAt, paidAt, amount: 1500000 };
       await http(expert, "post", `/expert/leads/${lead.id}/contract/confirm`).send(body).expect(403);
       await http(expert, "post", `/contracts/${c.body.id}/confirm-manual`).send(body).expect(403);
-      for (const confirm of [() => contracts.confirm(expert, lead.id, body), () => manual.confirm(c.body.id, expert, body)])
-        await assert.rejects(confirm, (error: any) => error.status === 403);
+      await assert.rejects(
+        () => manual.confirmInstallment(c.body.id, 1, expert, body),
+        (error: any) => error.status === 403,
+      );
       assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: c.body.id } })).manualConfirmedAt, null);
     } finally {
       await setActive(true);
     }
   });
 
-test("manual-flow: a late failure rolls back User, contract, schedule, benefits and invitation", async () => {
+test("signature flow: a late failure rolls back the second signature, account and contract", async () => {
   const f = await prepare();
-  const failure = failTransactionOperation("auditLog", "create");
+  const company = await commercialActorFixture(prisma, "COMPANY_DIRECTOR");
+  const signature = await salesSignatureFixture(prisma, f.lead.id);
+  await contracts.sign(company.id, f.lead.id, "COMPANY", signature);
+  const failure = failTransactionOperation("leadStudentInvitation", "create");
+  const sign = () => http(salesManager, "post", `/sales/leads/${f.lead.id}/contract/client-signature`).send(signature);
   try {
-    await http(expert, "post", `${f.path}/confirm`).send({ signedAt, paidAt, amount: 1500000 }).expect(500);
+    await sign().expect(500);
   } finally {
     failure.restore();
   }
+  assert.equal(await prisma.leadContractSignature.count({ where: { fileId: signature.fileId } }), 1);
   assert.equal(await prisma.user.count({ where: { email: f.dto.email } }), 0);
   const lead = await prisma.lead.findUniqueOrThrow({ where: { id: f.lead.id } });
   assert.equal(lead.status, "CONTRACT_PENDING");
   assert.equal(lead.contractId, null);
-  await http(expert, "post", `${f.path}/confirm`).send({ signedAt, paidAt, amount: 1500000 }).expect(201);
+  await sign().expect(201);
 });
 
 const internalOtpKeys = ["studentOtpHash", "studentOtpExpiry", "expertOtpHash", "expertOtpExpiry"] as const;
@@ -650,28 +688,21 @@ test("C03 generic create/meta and manual signature responses omit null and popul
   await prisma.contract.update({ where: { id: created.id }, data: otpMarkers });
   const updated = assertSafeJson((await http(expert, "patch", `/contracts/${created.id}/meta`).send({ serviceStartDate: "2026-01-01T00:00:00Z" }).expect(200)).body);
   assert.equal(updated.id, created.id);
-  for (let call = 0; call < 2; call++)
-    assert.equal(assertSafeJson((await http(expert, "post", `/contracts/${created.id}/manual-signature`).send({ signedAt }).expect(201)).body).id, created.id);
+  for (let call = 0; call < 2; call++) assertSafeJson((await http(expert, "post", `/contracts/${created.id}/manual-signature`).send({ signedAt }).expect(403)).body);
   const stored = await prisma.contract.findUniqueOrThrow({ where: { id: created.id } });
   for (const key of internalOtpKeys) assert.deepEqual(stored[key], otpMarkers[key]);
 });
 
-test("C03 nested lead contracts and manual confirmation/payment retries omit internal OTP keys", async () => {
+test("C03 nested lead contracts and authorized signature/payment responses omit internal OTP keys", async () => {
   const f = await prepare({ paymentType: "INSTALLMENT", installmentCount: 3 });
-  const receipt = { paidAt, signedAt, amount: 500000 };
-  const initial = assertSafeJson((await http(expert, "post", `${f.path}/confirm`).send(receipt).expect(201)).body);
+  const initial = await finish(f.lead.id, 500000);
   const id = initial.contract.id;
   await prisma.contract.update({ where: { id }, data: otpMarkers });
   assert.equal(assertSafeJson((await http(expert, "get", `/expert/leads/${f.lead.id}`).expect(200)).body).contract.id, id);
-  assert.equal(assertSafeJson((await http(expert, "post", f.path).send(f.dto).expect(201)).body).contract.id, id);
-  assert.equal(assertSafeJson((await http(expert, "post", `${f.path}/confirm`).send(receipt).expect(201)).body).contract.id, id);
-  assert.equal(assertSafeJson((await http(admin, "post", `/contracts/${id}/confirm-manual`).send(receipt).expect(201)).body).id, id);
-  for (let call = 0; call < 2; call++) {
-    const next = assertSafeJson((await http(expert, "post", `/contracts/${id}/installments/2/confirm`).send({ paidAt: "2026-02-28T10:00:00Z", amount: 500000 }).expect(201)).body);
-    assert.equal(next.id, id);
-    assert.equal(next.installments.filter((i: any) => i.paidAt).length, 2);
-  }
-  assert.equal(assertSafeJson(await manual.confirm(id, admin, receipt, true)).id, id);
+  const signature = await salesSignatureFixture(prisma, f.lead.id);
+  assert.equal(assertSafeJson((await http(salesManager, "post", `/sales/leads/${f.lead.id}/contract/client-signature`).send(signature).expect(201)).body).contractId, id);
+  assertSafeJson((await http(salesManager, "get", `/sales/leads/${f.lead.id}/payments`).expect(200)).body);
+  await http(admin, "post", `/contracts/${id}/confirm-manual`).send({ paidAt, signedAt, amount: 500000 }).expect(403);
 });
 
 test("C03 internal legacy OTP verification still reads credentials and signs without exposing them", async () => {

@@ -1,4 +1,4 @@
-import { Injectable, InternalServerErrorException, NotFoundException, Logger, ConflictException } from "@nestjs/common";
+import { Injectable, InternalServerErrorException, NotFoundException, Logger, ConflictException, ForbiddenException } from "@nestjs/common";
 import messages from "../../../../configs/messages";
 import { RoleRepository } from "../repository/role.repository";
 import { RoleModel } from "../repository/role.model";
@@ -22,6 +22,7 @@ export class RoleService {
         permissionIds: dto.permissions,
       });
     } catch (err: any) {
+      if (err instanceof ForbiddenException) throw err;
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
         throw new ConflictException(messages.ALREADY_USED("Code"));
       }
@@ -61,7 +62,7 @@ export class RoleService {
         permissionIds: dto.permissions,
       });
     } catch (err: any) {
-      if (err instanceof NotFoundException) throw err;
+      if (err instanceof NotFoundException || err instanceof ForbiddenException) throw err;
       this.logger.error(messages.DATABASE_UPDATE_ERROR(this.entity, id), err?.stack);
       throw new InternalServerErrorException(messages.DATABASE_UPDATE_ERROR(this.entity, id));
     }

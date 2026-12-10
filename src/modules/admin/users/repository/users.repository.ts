@@ -1,3 +1,4 @@
+import { forbidCommercialRoleGrant } from "../../commercial-role-access";
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "src/database/prisma.service";
 import { User } from "generated/prisma/client";
@@ -12,6 +13,7 @@ export class UsersRepository {
 
   async create(data: CreateUserDto): Promise<User> {
     const role = await this.prisma.role.findUnique({ where: { id: data.roleId }, select: { code: true } });
+    forbidCommercialRoleGrant(role?.code);
     return this.prisma.user.create({
       data: {
         firstname: data.firstname,
@@ -29,16 +31,23 @@ export class UsersRepository {
   }
 
   async update(id: number, data: UpdateUserDto): Promise<User> {
-    return this.prisma.user.update({
-      data: {
-        firstname: data.firstname,
-        lastname: data.lastname,
-        email: data.email,
-        organisationId: data.organisationId,
-        password: data.password,
-        avatarUrl: data.avatarUrl,
-      },
-      where: { id: id },
+    return this.prisma.$transaction(async tx => {
+      if (data.email !== undefined || data.password !== undefined) {
+        await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${id} FOR NO KEY UPDATE`;
+        const current = await tx.user.findUnique({ where: { id }, select: { role: { select: { code: true } } } });
+        forbidCommercialRoleGrant(current?.role.code);
+      }
+      return tx.user.update({
+        where: { id },
+        data: {
+          firstname: data.firstname,
+          lastname: data.lastname,
+          email: data.email,
+          organisationId: data.organisationId,
+          password: data.password,
+          avatarUrl: data.avatarUrl,
+        },
+      });
     });
   }
 

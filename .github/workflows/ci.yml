@@ -1,4 +1,4 @@
-# test publishes and deploys a new image; main promotes an already tested image.
+# test publishes an image; manual dispatch deploys to Test; main promotes a tested image.
 name: CI
 
 on:
@@ -9,6 +9,12 @@ on:
       - test
       - main
   workflow_dispatch:
+    inputs:
+      deploy_test:
+        description: Deploy to Test after database cutover preparation is approved
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -164,12 +170,15 @@ jobs:
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/test'
         env:
           IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
-        run: echo "image=ghcr.io/${GITHUB_REPOSITORY,,}@${IMAGE_DIGEST}" >> "$GITHUB_OUTPUT"
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}@${IMAGE_DIGEST}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          printf 'Published image %s\n' "$image" >> "$GITHUB_STEP_SUMMARY"
 
   deploy-test:
     name: Deploy to Test server
     needs: docker
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/test'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' && inputs.deploy_test
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:

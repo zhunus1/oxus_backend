@@ -15,7 +15,13 @@ describe("WazzupService", () => {
   const iframe = jest.fn();
   const channels = jest.fn();
   const withGrant = jest.fn();
-  const prisma = { user: { findUnique: findUser }, lead: { findFirst: findLead, findMany: listLeads } } as unknown as PrismaService;
+  const findRestriction = jest.fn();
+  const listRestrictions = jest.fn();
+  const prisma = {
+    user: { findUnique: findUser },
+    lead: { findFirst: findLead, findMany: listLeads },
+    salesContactRestriction: { findFirst: findRestriction, findMany: listRestrictions },
+  } as unknown as PrismaService;
   const client = { iframe, channels } as unknown as WazzupClient;
   const service = new WazzupService(prisma, client, new ConfigService({ WAZZUP_CHANNEL_ID: "test-channel" }), { withGrant } as unknown as WazzupAccessService);
   const actor = (role = "SALES_MANAGER") => ({
@@ -32,6 +38,8 @@ describe("WazzupService", () => {
     findUser.mockResolvedValue(actor());
     findLead.mockResolvedValue(lead);
     listLeads.mockResolvedValue([lead]);
+    findRestriction.mockResolvedValue(null);
+    listRestrictions.mockResolvedValue([]);
     iframe.mockResolvedValue({ url: "https://123.wazzup24.com/chat?token=fixture" });
     withGrant.mockImplementation((id: number, work: (providerId: string, validate: () => Promise<void>) => Promise<unknown>) => work(String(id), async () => undefined));
   });

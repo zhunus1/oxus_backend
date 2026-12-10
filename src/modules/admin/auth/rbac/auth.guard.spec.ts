@@ -86,7 +86,7 @@ describe("JwtAuthGuard RBAC", () => {
     await expect(guard.canActivate(context)).resolves.toBe(true);
     expect(findUnique).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        select: expect.objectContaining({ role: { select: { code: true, deletedAt: true, permissions: { select: { code: true } } } } }),
+        select: expect.objectContaining({ role: { select: { code: true, deletedAt: true, permissions: { where: { deletedAt: null }, select: { code: true } } } } }),
       }),
     );
   });

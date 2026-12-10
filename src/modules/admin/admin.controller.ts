@@ -1,5 +1,5 @@
 import { PageQueryDto } from "src/common/dto/page-query.dto";
-import { financeListResponse, financeSummaryResponse, earningsResponse } from "src/common/openapi/flow-responses";
+import { financeListResponse, financeSummaryResponse, financeCashFlowResponse, earningsResponse } from "src/common/openapi/flow-responses";
 import { BadRequestException, Body, Controller, Get, NotFoundException, Param, ParseIntPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiResponse, ApiTags } from "@nestjs/swagger";
 import { Prisma } from "generated/prisma/client";
@@ -14,6 +14,7 @@ import { CrmStudentsQueryDto } from "./api/dto/crm-students-query.dto";
 import { UpdateCrmStudentStatusDto } from "./api/dto/update-crm-student-status.dto";
 import { AdminCreateUserDto } from "./api/dto/admin-create-user.dto";
 import { AdminPatchUserDto } from "./api/dto/admin-patch-user.dto";
+import { FinanceCashFlowQueryDto } from "./api/dto/finance-cash-flow-query.dto";
 import { FinanceContractsQueryDto } from "./api/dto/finance-contracts-query.dto";
 import { ADMIN_USER_LIST_SELECT } from "./admin-user.select";
 
@@ -163,6 +164,16 @@ export class AdminController {
   @Roles("ADMIN")
   async getFinanceSummary() {
     return this.financeService.getSummary();
+  }
+
+  @ApiBearerAuth()
+  @ApiResponse({ status: 200, schema: financeCashFlowResponse })
+  @Get("finance/cash-flow")
+  @ApiOperation({ summary: "Confirmed Sales receipts and refunds by their actual operation dates" })
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles("ADMIN")
+  async getFinanceCashFlow(@Query() query: FinanceCashFlowQueryDto) {
+    return this.financeService.getCashFlow(query);
   }
 
   @ApiBearerAuth()

@@ -16,30 +16,34 @@ import { PassThrough, Readable } from "node:stream";
 import { MinioService } from "./minio.service";
 import { isStudentDocumentDownloadMime, STUDENT_DOCUMENT_MAX_BYTES, validateStudentDocumentFile } from "./student-document-file";
 
-export const STUDENT_DOCUMENT_KEY_PATTERN = /^documents\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const storageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 @Injectable()
 export class StudentDocumentStorageService {
-  private readonly logger = new Logger(StudentDocumentStorageService.name);
+  protected readonly bucketSuffix: string = "student-documents";
+  protected readonly keyPrefix: string = "documents";
+  private readonly logger = new Logger(this.constructor.name);
   private bucketCheck?: Promise<void>;
 
   constructor(private readonly minio: MinioService) {}
 
   private get bucket(): string {
     const base = this.minio.getBucketName();
-    const bucket = `${base}-student-documents`;
+    const bucket = `${base}-${this.bucketSuffix}`;
     if (!base || bucket.length > 63 || !/^[a-z0-9][a-z0-9.-]*[a-z0-9]$/.test(bucket) || bucket.includes("..")) throw this.failure("configuration");
     return bucket;
   }
 
   private failure(operation: string): ServiceUnavailableException {
     // Never log SDK messages/stack/input: these can contain endpoints, keys or credentials.
-    this.logger.error(`Student document storage operation failed: ${operation}`);
+    this.logger.error(`Private document storage operation failed: ${operation}`);
     return new ServiceUnavailableException("Document storage is unavailable");
   }
 
   private assertKey(key: string): void {
-    if (typeof key !== "string" || key.length !== 46 || !STUDENT_DOCUMENT_KEY_PATTERN.test(key)) throw new BadRequestException("Invalid document storage key");
+    const prefix = `${this.keyPrefix}/`;
+    if (typeof key !== "string" || key.length !== prefix.length + 36 || !key.startsWith(prefix) || !storageIdPattern.test(key.slice(prefix.length)))
+      throw new BadRequestException("Invalid document storage key");
   }
 
   private assertPrivateAcl(acl: Pick<GetBucketAclCommandOutput, "Owner" | "Grants">): void {
@@ -114,7 +118,7 @@ export class StudentDocumentStorageService {
     // Own the bytes across asynchronous I/O; callers cannot mutate the validated buffer mid-upload.
     const body = Buffer.from(validated.buffer);
     await this.ensurePrivateBucket(options?.signal);
-    const fileKey = `documents/${randomUUID()}`;
+    const fileKey = `${this.keyPrefix}/${randomUUID()}`;
     // Persist a recovery intent before PutObject, without coupling storage to the database.
     await options?.beforeUpload?.(fileKey);
     try {

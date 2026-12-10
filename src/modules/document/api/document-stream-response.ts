@@ -9,7 +9,7 @@ export async function streamDocumentResponse(
   req: UserRequest,
   res: Response,
   id: number,
-  read: (signal: AbortSignal) => Promise<{ stream: Readable; contentType: StudentDocumentDownloadMime; size: number }>,
+  read: (signal: AbortSignal) => Promise<{ stream: Readable; contentType: StudentDocumentDownloadMime; size: number; filename?: string }>,
 ) {
   const abort = new AbortController();
   let stream: Readable | undefined;
@@ -45,7 +45,8 @@ export async function streamDocumentResponse(
       cleanup();
       return;
     }
-    res.setHeader("Content-Disposition", `attachment; filename="document-${id}.${studentDocumentDownloadExtension(result.contentType)}"`);
+    if (result.filename) res.attachment(result.filename);
+    else res.setHeader("Content-Disposition", `attachment; filename="document-${id}.${studentDocumentDownloadExtension(result.contentType)}"`);
     res.setHeader("Content-Type", result.contentType);
     res.setHeader("Content-Length", result.size);
     res.setHeader("Cache-Control", "private, no-store");

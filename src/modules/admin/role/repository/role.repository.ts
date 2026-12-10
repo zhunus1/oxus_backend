@@ -1,3 +1,4 @@
+import { forbidCommercialRoleGrant } from "../../commercial-role-access";
 import { Injectable } from "@nestjs/common";
 import { PrismaService } from "../../../../database/prisma.service";
 import { RoleModel } from "./role.model";
@@ -12,6 +13,7 @@ export class RoleRepository {
   ) {}
 
   async create(data: { name: string; code: string; description?: string | null; permissionIds?: number[] }): Promise<RoleModel> {
+    forbidCommercialRoleGrant(data.code);
     return this.prisma.role.create({
       data: {
         name: data.name,
@@ -60,6 +62,10 @@ export class RoleRepository {
     const { role, affected } = await this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT "id" FROM "Role" WHERE "id" = ${id} FOR UPDATE`;
       const previous = await tx.role.findUniqueOrThrow({ where: { id }, include: { permissions: { where: { deletedAt: null } } } });
+      if (data.code !== undefined && data.code !== previous.code) {
+        forbidCommercialRoleGrant(previous.code);
+        forbidCommercialRoleGrant(data.code);
+      }
       const affected = await this.wazzupAccess.revocableUsers(tx, { roleId: id });
       const role = await tx.role.update({
         where: { id },

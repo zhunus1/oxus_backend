@@ -1,12 +1,17 @@
+import { salesActivityPayload } from "../domain/sales-comment";
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
+import { isDeepStrictEqual } from "node:util";
 import { LeadStatus, Prisma } from "generated/prisma/client";
 import { PrismaService } from "src/database/prisma.service";
 import { ExpertLeadFiltersDto, ExpertLeadQueryDto } from "../api/dto/sales/expert-lead-query.dto";
 import { ExpertFollowUpDto, ExpertQuestionnaireDto } from "../api/dto/sales/sales-v2.dto";
 import { leadTransaction } from "../domain/lead-transaction";
 import { leadStatusUpdate } from "../domain/lead-status";
+import { contractFilePublicSelect } from "../domain/lead-contract-file";
 import { consultationOutcomeStage } from "../domain/sales-stage-transition";
-import { cancelConsultationWork, completeConsultationWork } from "../domain/consultation-tasks";
+import { completeConsultationWork, scheduleConsultationRebooking } from "../domain/consultation-tasks";
+import { assertUnheldConsultation, closeUnheldConsultation, noShowDeadline } from "../domain/unheld-consultation";
+import { isContactRestricted } from "../domain/sales-contact-restriction";
 import { assertContractAccess } from "src/modules/contract/domain/contract-access";
 import { salesLeadDetailInclude, salesLeadListInclude } from "../repository/sales-lead.repository";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
@@ -91,9 +96,9 @@ export class ExpertLeadService {
       where: { id: leadId, assignedExpertUserId: expertId, deletedAt: null },
       include: {
         ...salesLeadDetailInclude,
-        contractDraft: true,
+        contractDraft: { include: { reviewFile: { select: contractFilePublicSelect } } },
         expertCalls: { orderBy: [{ createdAt: "desc" }, { id: "desc" }], include: { expertUser: { select: { id: true, firstname: true, lastname: true } } } },
-        activities: { orderBy: [{ createdAt: "desc" }, { id: "desc" }] },
+        activities: { orderBy: [{ pinnedAt: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }, { id: "desc" }] },
         contract: {
           select: {
             id: true,
@@ -117,7 +122,7 @@ export class ExpertLeadService {
     });
     if (!lead) throw new NotFoundException("Lead not found");
     if (lead.contractId) await assertContractAccess(this.prisma, lead.contractId, expertId);
-    return lead;
+    return { ...lead, activities: lead.activities.map(salesActivityPayload) };
   }
 
   /** Idempotently marks work on an assigned consultation lead; it does not claim a lead or confirm a meeting. */
@@ -156,54 +161,108 @@ export class ExpertLeadService {
   async followUp(expertId: number, leadId: number, dto: ExpertFollowUpDto) {
     const result = await leadTransaction(this.prisma, async tx => {
       const lead = await this.owned(tx, expertId, leadId);
-      if (!["CALL_SCHEDULED", "OFFICE_INVITED"].includes(lead.status)) throw new ConflictException("Lead is not awaiting a consultation outcome");
-      const call = await tx.leadExpertCall.findFirst({ where: { leadId, expertUserId: expertId, status: { in: ["REQUESTED", "CONFIRMED"] } }, orderBy: { createdAt: "desc" } });
-      if (!call) throw new ConflictException("No active consultation");
-      const completedAt = new Date();
-      if (dto.reason !== "RESCHEDULED" && call.startTime > completedAt) throw new ConflictException("Consultation has not started yet");
-      if (dto.reason === "FOLLOW_UP" && call.status !== "CONFIRMED") throw new ConflictException("Confirm the consultation before recording its outcome");
-      const nextActionAt = dto.nextActionAt ? new Date(dto.nextActionAt) : undefined;
-      if (nextActionAt && (dto.reason !== "FOLLOW_UP" || !(nextActionAt > completedAt)))
-        throw new BadRequestException("A scheduled next action requires a held consultation and a future time");
-      await tx.leadExpertCall.update({
-        where: { id: call.id },
-        data: {
-          status: "COMPLETED",
-          completedAt,
-          outcome: dto.reason,
-          responseComment: dto.comment?.trim(),
-          questionnaire: lead.expertQuestionnaire ?? Prisma.JsonNull,
-        },
+      const call = await tx.leadExpertCall.findFirst({
+        where: { leadId, expertUserId: expertId, ...(dto.callId ? { id: dto.callId } : { status: { in: ["REQUESTED", "CONFIRMED"] } }) },
+        orderBy: { createdAt: "desc" },
       });
-      if (call.meetingId) await tx.meeting.update({ where: { id: call.meetingId }, data: { status: dto.reason === "FOLLOW_UP" ? "COMPLETED" : "CANCELLED" } });
-      if (dto.reason === "FOLLOW_UP") await completeConsultationWork(tx, call, completedAt, lead.assignedSalesManagerId ?? call.salesManagerId, nextActionAt);
-      else await cancelConsultationWork(tx, leadId, [call.id], completedAt);
+      if (!call) throw new ConflictException("No active consultation");
+      const nextActionAt = dto.nextActionAt ? new Date(dto.nextActionAt) : undefined;
+      const comment = dto.comment?.trim() ?? null;
+      const actualParticipants = dto.actualParticipants?.map(({ name, role }) => ({ name, role }));
+      const declaredHeldAt = dto.heldAt ? new Date(dto.heldAt) : undefined;
+      if (dto.callId && call.outcome === dto.reason) {
+        const prior = await tx.leadActivity.findFirst({
+          where: { leadId, actorUserId: expertId, type: "EXPERT_FOLLOW_UP", metadata: { path: ["callId"], equals: call.id } },
+          select: { metadata: true },
+        });
+        const recorded = prior?.metadata as { comment: string | null; nextActionAt?: string | null; declaredHeldAt?: string | null } | undefined;
+        if (
+          recorded &&
+          recorded.comment === comment &&
+          (recorded.nextActionAt ?? null) === (nextActionAt?.toISOString() ?? null) &&
+          (recorded.declaredHeldAt ?? null) === (declaredHeldAt?.toISOString() ?? null) &&
+          isDeepStrictEqual(call.actualParticipants, actualParticipants ?? null)
+        ) {
+          return { lead, call, notification: null, changed: false };
+        }
+        throw new ConflictException("The consultation already has a different recorded outcome");
+      }
+      if (!["CALL_SCHEDULED", "OFFICE_INVITED"].includes(lead.status)) throw new ConflictException("Lead is not awaiting a consultation outcome");
+      const managerId = lead.assignedSalesManagerId ?? call.salesManagerId;
+      const completedAt = new Date();
+      const heldAt = declaredHeldAt ?? completedAt;
+      if (dto.reason !== "FOLLOW_UP" && (actualParticipants || declaredHeldAt)) throw new BadRequestException("Actual participants and end time require a held consultation");
+      if (nextActionAt && (dto.reason === "NO_SHOW" || !(nextActionAt > (dto.reason === "FOLLOW_UP" ? heldAt : completedAt))))
+        throw new BadRequestException("Provide the next action time after the consultation or reschedule");
+      if (dto.reason === "FOLLOW_UP") {
+        if (call.startTime > completedAt) throw new ConflictException("Consultation has not started yet");
+        if (call.status !== "CONFIRMED") throw new ConflictException("Confirm the consultation before recording its outcome");
+        if (call.plannedParticipants && (!actualParticipants?.length || !declaredHeldAt))
+          throw new BadRequestException("Provide the actual consultation participants and end time");
+        if (!(heldAt >= call.startTime && heldAt <= completedAt)) throw new BadRequestException("The actual end must be between the scheduled start and the current time");
+        await tx.leadExpertCall.update({
+          where: { id: call.id },
+          data: {
+            status: "COMPLETED",
+            completedAt,
+            heldAt,
+            actualParticipants,
+            outcome: dto.reason,
+            responseComment: comment,
+            questionnaire: lead.expertQuestionnaire ?? Prisma.JsonNull,
+          },
+        });
+        if (call.meetingId) await tx.meeting.update({ where: { id: call.meetingId }, data: { status: "COMPLETED" } });
+        await completeConsultationWork(tx, call, completedAt, managerId, nextActionAt, heldAt);
+      } else {
+        assertUnheldConsultation(call, dto.reason, completedAt);
+        await closeUnheldConsultation(tx, call, dto.reason, comment, completedAt, lead.expertQuestionnaire ?? Prisma.JsonNull);
+        const noShow = dto.reason === "NO_SHOW";
+        await scheduleConsultationRebooking(tx, call, managerId, noShow ? noShowDeadline(call.startTime) : (nextActionAt ?? completedAt), noShow);
+      }
       await tx.notificationLog.updateMany({ where: { leadId, type: "LEAD_EXPERT_CALL_REQUEST", status: "PENDING" }, data: { status: "CANCELLED" } });
       const updated = await tx.lead.update({
         where: { id: leadId },
         data: { ...leadStatusUpdate(lead.status, "RECALL"), callbackReason: "FOLLOW_UP", ...(await consultationOutcomeStage(tx, lead, expertId, dto.reason, call.id)) },
       });
       await tx.leadActivity.create({
-        data: { leadId, actorUserId: expertId, type: "EXPERT_FOLLOW_UP", metadata: { callId: call.id, reason: dto.reason, comment: dto.comment?.trim() ?? null } },
-      });
-      const notification = await tx.notificationLog.create({
         data: {
           leadId,
-          userId: call.salesManagerId,
-          channel: "IN_APP",
-          type: "LEAD_FOLLOW_UP",
-          status: "SENT",
-          sentAt: new Date(),
-          scheduledFor: new Date(),
-          content: "",
-          metadata: { leadId, reason: dto.reason, params: { leadName: lead.displayName ?? null, leadId, reason: dto.reason } },
+          actorUserId: expertId,
+          type: "EXPERT_FOLLOW_UP",
+          metadata: {
+            callId: call.id,
+            reason: dto.reason,
+            comment,
+            nextActionAt: nextActionAt?.toISOString() ?? null,
+            declaredHeldAt: declaredHeldAt?.toISOString() ?? null,
+            ...(dto.reason === "FOLLOW_UP" ? { heldAt: heldAt.toISOString(), actualParticipants: actualParticipants ?? null } : {}),
+          },
         },
       });
-      return { lead: updated, call, notification };
+      const notification =
+        lead.activePauseId || (await isContactRestricted(tx, lead))
+          ? null
+          : await tx.notificationLog.create({
+              data: {
+                leadId,
+                userId: managerId,
+                channel: "IN_APP",
+                type: "LEAD_FOLLOW_UP",
+                status: "SENT",
+                sentAt: new Date(),
+                scheduledFor: new Date(),
+                content: "",
+                metadata: { leadId, reason: dto.reason, params: { leadName: lead.displayName ?? null, leadId, reason: dto.reason } },
+              },
+            });
+      return { lead: updated, call, notification, changed: true };
     });
-    this.changed(result.lead);
-    this.realtime.emitExpertCallRemoved(expertId, result.call.id);
-    this.realtime.emitNotification(result.notification.userId, result.notification);
+    if (result.changed) {
+      this.changed(result.lead);
+      this.realtime.emitExpertCallRemoved(expertId, result.call.id);
+      if (result.notification) this.realtime.emitNotification(result.notification.userId, result.notification);
+    }
     return result.lead;
   }
 

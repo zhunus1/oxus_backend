@@ -47,7 +47,7 @@ export class JwtAuthGuard implements CanActivate {
             select: {
               code: true,
               deletedAt: true,
-              permissions: { select: { code: true } },
+              permissions: { where: { deletedAt: null }, select: { code: true } },
             },
           },
         },

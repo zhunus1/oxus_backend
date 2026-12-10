@@ -3,9 +3,14 @@ import { Cron } from "@nestjs/schedule";
 import { InjectQueue } from "@nestjs/bullmq";
 import { Injectable, Logger, NotFoundException, OnModuleInit } from "@nestjs/common";
 import { Queue } from "bullmq";
+import type { NotificationLog } from "generated/prisma/client";
 import { PrismaService } from "src/database/prisma.service";
 import { NotificationQueryDto } from "../api/dto/sales/notification-query.dto";
-import { notificationPayload } from "../domain/notification-payload";
+import { isTaskSlaNotification, LEAD_BRIEF_OVERDUE, LEAD_PAYMENT_OVERDUE, notificationPayload } from "../domain/notification-payload";
+import { salesSlaDirector, SALES_DIRECTOR_ROLE, SALES_MANAGER_ROLE } from "../domain/lead.constants";
+
+const leadAccess = { select: { assignedSalesManagerId: true, assignedExpertUserId: true, deletedAt: true } };
+type NotificationWithLead = NotificationLog & { lead: { assignedSalesManagerId: number | null; assignedExpertUserId: number | null; deletedAt: Date | null } | null };
 
 /** Schedules persistent in-app reminders and restores due jobs after queue outages. */
 @Injectable()
@@ -77,23 +82,29 @@ export class LeadNotificationService implements OnModuleInit {
   }
 
   /** Returns the user notification history, optionally including pending reminders. */
-  async list(userId: number, query: NotificationQueryDto) {
+  async list(userId: number, query: NotificationQueryDto, role: string | boolean = false) {
+    const statuses = ["SENT", ...(query.includeScheduled ? ["PENDING"] : []), ...(query.includeCancelled ? ["CANCELLED"] : [])];
     const where = {
       userId,
       channel: "IN_APP",
-      status: query.includeScheduled ? { in: ["SENT", "PENDING"] } : "SENT",
+      status: statuses.length === 1 ? "SENT" : { in: statuses },
       ...(query.unreadOnly ? { readAt: null } : {}),
     } as const;
     const [data, total] = await Promise.all([
       this.prisma.notificationLog.findMany({
         where,
+        include: { lead: leadAccess },
         skip: (query.page - 1) * query.limit,
         take: query.limit,
         orderBy: [{ scheduledFor: "desc" }, { id: "desc" }],
       }),
       this.prisma.notificationLog.count({ where }),
     ]);
-    return { data: data.map(notificationPayload), meta: { page: query.page, limit: query.limit, total, totalPages: Math.ceil(total / query.limit) } };
+    const access = await this.historyAccess(userId, role, data);
+    return {
+      data: data.map(row => this.historyPayload(row, userId, role, access)),
+      meta: { page: query.page, limit: query.limit, total, totalPages: Math.ceil(total / query.limit) },
+    };
   }
 
   /** Counts delivered unread in-app notifications for this user. */
@@ -102,13 +113,43 @@ export class LeadNotificationService implements OnModuleInit {
   }
 
   /** Marks a delivered notification as read only for its recipient. */
-  async markRead(userId: number, notificationId: number) {
+  async markRead(userId: number, notificationId: number, role: string | boolean = false) {
     const result = await this.prisma.notificationLog.updateMany({
       where: { id: notificationId, userId, channel: "IN_APP", status: "SENT" },
       data: { readAt: new Date() },
     });
     if (result.count !== 1) throw new NotFoundException("Notification not found");
-    return notificationPayload(await this.prisma.notificationLog.findUniqueOrThrow({ where: { id: notificationId } }));
+    const notification = await this.prisma.notificationLog.findUniqueOrThrow({ where: { id: notificationId }, include: { lead: leadAccess } });
+    return this.historyPayload(notification, userId, role, await this.historyAccess(userId, role, [notification]));
+  }
+
+  private async historyAccess(userId: number, role: string | boolean, rows: NotificationWithLead[]) {
+    const taskIds = role === "EXPERT" ? rows.flatMap(row => (row.taskId && isTaskSlaNotification(row.type) && row.lead?.assignedExpertUserId !== userId ? [row.taskId] : [])) : [];
+    const [director, tasks] = await Promise.all([
+      role === SALES_DIRECTOR_ROLE && rows.some(row => row.leadId !== null)
+        ? this.prisma.user.findFirst({ where: { id: userId, ...salesSlaDirector }, select: { id: true } })
+        : null,
+      taskIds.length
+        ? this.prisma.leadTask.findMany({
+            where: { id: { in: taskIds }, assigneeId: userId, expertCall: { expertUserId: userId } },
+            select: { id: true },
+          })
+        : [],
+    ]);
+    return { isDirector: !!director, taskIds: new Set(tasks.map(task => task.id)) };
+  }
+
+  private historyPayload({ lead, ...row }: NotificationWithLead, userId: number, role: string | boolean, access: { isDirector: boolean; taskIds: Set<number> }) {
+    const visible = !!lead && !lead.deletedAt;
+    const manager = visible && (role === true || role === SALES_MANAGER_ROLE) && lead.assignedSalesManagerId === userId;
+    const expert = visible && role === "EXPERT" && lead.assignedExpertUserId === userId;
+    const director = visible && access.isDirector;
+    let includeDetails = row.leadId === null || role === false || manager || expert || director;
+    if (isTaskSlaNotification(row.type)) {
+      const previousConsultation = visible && role === "EXPERT" && row.taskId !== null && access.taskIds.has(row.taskId);
+      includeDetails = row.type === LEAD_BRIEF_OVERDUE || row.type === LEAD_PAYMENT_OVERDUE ? director : manager || expert || previousConsultation;
+    }
+    return notificationPayload(row, includeDetails);
   }
 
   /** Marks all delivered unread notifications for the recipient in one update. */

@@ -17,6 +17,17 @@ jest.mock("src/database/prisma.service", () => ({ PrismaService: class {} }));
 jest.mock("uuid", () => ({ v4: jest.fn(() => "lead-meeting-room") }));
 
 describe("LeadExpertCallService", () => {
+  const qualifiedLead = {
+    id: 8,
+    studentName: "Student Name",
+    cityOverride: "Алматы",
+    admissionYear: 2028,
+    decisionParticipants: "Mother and student",
+    inquiryRequest: "Admission support",
+    qualification: "QUALIFIED",
+    familyInterestConfirmed: true,
+    submissions: [],
+  };
   const emitExpertCallRequested = jest.fn();
   const emitExpertCallUpdated = jest.fn();
   const emitLeadUpdated = jest.fn();
@@ -35,7 +46,13 @@ describe("LeadExpertCallService", () => {
     const startTime = new Date();
     startTime.setUTCDate(startTime.getUTCDate() + 2);
     startTime.setUTCHours(10, 0, 0, 0);
-    const dto = { expertUserId: 23, format: "ONLINE" as const, startTime: startTime.toISOString(), endTime: new Date(startTime.getTime() + 3600_000).toISOString() };
+    const dto = {
+      expertUserId: 23,
+      format: "ONLINE" as const,
+      startTime: startTime.toISOString(),
+      endTime: new Date(startTime.getTime() + 3600_000).toISOString(),
+      plannedParticipants: [{ name: "Parent", role: "Mother" }],
+    };
     const leadFindFirst = jest.fn();
     const callFindFirst = jest.fn();
     const consultationFindFirst = jest.fn();
@@ -43,7 +60,10 @@ describe("LeadExpertCallService", () => {
     const prisma = {
       lead: { findFirst: leadFindFirst },
       user: { findFirst: jest.fn().mockResolvedValue({ firstname: "Expert", lastname: "Name", timezone: "UTC", consultantProfile: { id: 31 } }) },
-      expertSchedule: { findFirst: jest.fn().mockResolvedValue({ id: 1 }) },
+      expertSchedule: { findMany: jest.fn().mockResolvedValue([{ dayOfWeek: startTime.getUTCDay() || 7, startMinute: 0, endMinute: 1440 }]) },
+      expertWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      companyWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      staffWorkWeek: { findUnique: jest.fn().mockResolvedValue(null) },
       consultation: { findFirst: consultationFindFirst },
       leadExpertCall: { findFirst: callFindFirst },
       leadMeetingInvitation: { create: createInvitation },
@@ -51,7 +71,7 @@ describe("LeadExpertCallService", () => {
     const service = new LeadExpertCallService(prisma as unknown as PrismaService, realtime);
 
     beforeEach(() => {
-      leadFindFirst.mockResolvedValue({ id: 8, submissions: [] });
+      leadFindFirst.mockResolvedValue(qualifiedLead);
       callFindFirst.mockResolvedValue(null);
       consultationFindFirst.mockResolvedValue(null);
       createInvitation.mockResolvedValue({ id: "invitation-1", expiresAt: startTime });
@@ -100,6 +120,57 @@ describe("LeadExpertCallService", () => {
       });
       expect(createInvitation).toHaveBeenCalledTimes(1);
     });
+
+    it.each([
+      ["studentName", "нужно изменить имя"],
+      ["city", null],
+      ["admissionYear", null],
+      ["decisionParticipants", " "],
+      ["inquiryRequest", null],
+      ["qualification", "NEEDS_CLARIFICATION"],
+      ["qualification", "NOT_QUALIFIED"],
+      ["familyInterestConfirmed", false],
+    ])("rejects a preview when %s is missing or invalid (%j)", async (field, value) => {
+      leadFindFirst.mockResolvedValue({ ...qualifiedLead, [field === "city" ? "cityOverride" : field]: value });
+      await expect(service.preview(17, 8, dto)).rejects.toMatchObject({
+        status: 409,
+        response: { code: "LEAD_QUALIFICATION_INCOMPLETE", fields: [field] },
+      });
+      expect(createInvitation).not.toHaveBeenCalled();
+    });
+
+    it("accepts the student's name from a student lead and city from its calculator", async () => {
+      leadFindFirst.mockResolvedValue({
+        ...qualifiedLead,
+        studentName: null,
+        displayName: qualifiedLead.studentName,
+        role: "student",
+        cityOverride: null,
+        submissions: [{ rawPayload: {}, normalizedPayload: { questionnaire: { answers: [{ questionId: "city", optionIds: ["almaty"] }] } } }],
+      });
+      await expect(service.preview(17, 8, dto)).resolves.toMatchObject({ invitationId: "invitation-1" });
+    });
+
+    it("rechecks qualification when saving a previously valid invitation", async () => {
+      const tx = {
+        lead: { findFirst: jest.fn().mockResolvedValue({ ...qualifiedLead, decisionParticipants: null }) },
+        leadMeetingInvitation: { findFirst: jest.fn().mockResolvedValue({ id: "invitation-1" }) },
+        $queryRaw: jest.fn(),
+        user: { findFirst: prisma.user.findFirst },
+      };
+      const database = {
+        $transaction: async (operation: (transaction: typeof tx) => Promise<unknown>) => operation(tx),
+        leadMeetingInvitation: {
+          findFirst: jest.fn().mockResolvedValue({ booking: dto, expiresAt: startTime }),
+        },
+        leadExpertCall: { findFirst: jest.fn().mockResolvedValue(null) },
+      };
+      const calls = new LeadExpertCallService(database as unknown as PrismaService, realtime);
+      await expect(calls.savePreview(17, 8, "invitation-1")).rejects.toMatchObject({
+        status: 409,
+        response: { code: "LEAD_QUALIFICATION_INCOMPLETE", fields: ["decisionParticipants"] },
+      });
+    });
   });
 
   it("returns the confirmed Shymkent office address and permits deployment overrides", () => {
@@ -142,20 +213,24 @@ describe("LeadExpertCallService", () => {
     const tx = {
       $executeRaw: jest.fn().mockResolvedValue(1),
       lead: {
-        findFirst: jest.fn().mockResolvedValue({ id: 8 }),
+        findFirst: jest.fn().mockResolvedValue(qualifiedLead),
+        findUnique: jest.fn().mockResolvedValue(qualifiedLead),
         update: jest.fn().mockResolvedValue({ id: 8 }),
       },
       user: {
         findFirst: jest.fn().mockResolvedValue({ id: 23, timezone: "UTC", consultantProfile: { id: 31 } }),
       },
-      expertSchedule: { findFirst: jest.fn().mockResolvedValue({ id: 4 }) },
+      expertSchedule: { findMany: jest.fn().mockResolvedValue([{ dayOfWeek: startTime.getUTCDay() || 7, startMinute: 540, endMinute: 660 }]) },
+      expertWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      companyWorkdayOverride: { findMany: jest.fn().mockResolvedValue([]) },
+      staffWorkWeek: { findUnique: jest.fn().mockResolvedValue(null) },
       consultation: { findFirst: jest.fn().mockResolvedValue(null) },
       leadExpertCall: {
         findFirst: leadCallFindFirst,
         create: jest.fn().mockResolvedValue(createdCall),
       },
       leadCallback: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
-      leadTask: { createMany: jest.fn().mockResolvedValue({ count: 3 }) },
+      leadTask: { createMany: jest.fn().mockResolvedValue({ count: 3 }), updateMany: jest.fn() },
       notificationLog: {
         createMany: jest.fn().mockResolvedValue({ count: 2 }),
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
@@ -174,15 +249,10 @@ describe("LeadExpertCallService", () => {
       startTime: startTime.toISOString(),
       endTime: endTime.toISOString(),
       comment: "  Parent consultation  ",
+      plannedParticipants: [{ name: "Parent", role: "Mother" }],
     });
 
-    expect(tx.expertSchedule.findFirst).toHaveBeenCalledWith({
-      where: expect.objectContaining({
-        expertId: 23,
-        startMinute: { lte: 600 },
-        endMinute: { gte: 630 },
-      }),
-    });
+    expect(tx.expertSchedule.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { expertId: 23, dayOfWeek: startTime.getUTCDay() || 7 } }));
     expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
     expect(tx.leadExpertCall.create).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -198,6 +268,10 @@ describe("LeadExpertCallService", () => {
     expect(emitNotification).toHaveBeenCalledWith(23, notification);
     expect(schedule).toHaveBeenCalledTimes(1);
     expect(result).toBe(createdCall);
+    expect(tx.leadTask.updateMany).toHaveBeenCalledWith({
+      where: { leadId: 8, automationKey: { endsWith: ":REBOOK" }, completedAt: null, cancelledAt: null },
+      data: { completedAt: expect.any(Date) },
+    });
     expect(tx.notificationLog.createMany).toHaveBeenCalledWith({
       data: expect.arrayContaining([
         expect.objectContaining({ userId: 23, channel: "EMAIL", type: "LEAD_EXPERT_CALL_ASSIGNED", status: "PENDING" }),
@@ -289,28 +363,28 @@ describe("LeadExpertCallService", () => {
     expect(tx.leadExpertCall.update).not.toHaveBeenCalled();
   });
 
-  it("returns a declined call to the responsible manager's NEW queue", async () => {
+  it("notifies the current manager when an expired request from the previous manager is declined", async () => {
     const call = {
       id: 6,
       leadId: 8,
       salesManagerId: 17,
       expertUserId: 23,
       status: "REQUESTED",
-      startTime: new Date(Date.now() + 24 * 60 * 60 * 1000),
-      endTime: new Date(Date.now() + 25 * 60 * 60 * 1000),
+      startTime: new Date(Date.now() - 2 * 60 * 60 * 1000),
+      endTime: new Date(Date.now() - 60 * 60 * 1000),
       expertUser: { consultantProfile: { id: 31 } },
-      lead: { id: 8, assignedSalesManagerId: 17 },
+      lead: { id: 8, assignedSalesManagerId: 18 },
     };
     const updated = { ...call, status: "DECLINED", lead: { ...call.lead, status: "NEW" } };
-    const notification = { id: 12, userId: 17 };
+    const notification = { id: 12, userId: 18 };
     const tx = {
-      lead: { update: jest.fn().mockResolvedValue({ id: 8, status: "NEW" }) },
+      lead: { update: jest.fn().mockResolvedValue({ id: 8, status: "NEW" }), findUnique: jest.fn().mockResolvedValue({ activePauseId: null }) },
       leadExpertCall: {
         findFirst: jest.fn().mockResolvedValue(call),
         update: jest.fn().mockResolvedValue(updated),
       },
       leadActivity: { create: jest.fn().mockResolvedValue({ id: 7 }) },
-      leadTask: { updateMany: jest.fn().mockResolvedValue({ count: 3 }) },
+      leadTask: { updateMany: jest.fn().mockResolvedValue({ count: 3 }), createMany: jest.fn().mockResolvedValue({ count: 1 }) },
       notificationLog: { create: jest.fn().mockResolvedValue(notification), updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
     };
     const prisma = {
@@ -327,10 +401,12 @@ describe("LeadExpertCallService", () => {
         data: expect.objectContaining({ status: "DECLINED", responseComment: "Busy" }),
       }),
     );
-    expect(emitLeadUpdated).toHaveBeenCalledWith(17, updated.lead);
+    expect(emitLeadUpdated).toHaveBeenCalledWith(18, updated.lead);
+    expect(emitExpertCallUpdated).toHaveBeenCalledWith(23, 18, updated);
     expect(tx.notificationLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         type: "LEAD_EXPERT_CALL_RESPONSE",
+        userId: 18,
         content: "",
         metadata: { callId: 6, params: { response: "DECLINED" } },
       }),

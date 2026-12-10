@@ -4,7 +4,7 @@ import { pageBounds, PageQueryDto } from "src/common/dto/page-query.dto";
 import { recordContractEmails } from "../domain/contract-emails";
 import { legacyGatewayContract, manualReceiptContract } from "../domain/contract-payment-routing";
 import { leadTransaction } from "src/modules/lead/domain/lead-transaction";
-import { BadRequestException, ConflictException, Injectable } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable } from "@nestjs/common";
 import { BaseRepository } from "src/database/prisma.repository";
 import { ContractStatus } from "generated/prisma/client";
 import { CreateContractForStudentDto } from "../api/dto/create-contract-for-student.dto";
@@ -80,6 +80,9 @@ export class ContractRepository extends BaseRepository {
   async create(dto: CreateContractForStudentDto, actorId: number): Promise<SafeContract> {
     return leadTransaction(this.prisma, async tx => {
       await assertStudentContractCreation(tx, dto.studentId, actorId);
+      if (await tx.lead.findFirst({ where: { studentId: dto.studentId, deletedAt: null }, select: { id: true } })) {
+        throw new ForbiddenException("Prepare a Sales contract on the assigned deal");
+      }
       await lockStudentWithoutContract(tx, dto.studentId);
       const contractNumber = dto.contractNumber ?? (await nextContractNumber(tx));
       return tx.contract.create({
@@ -101,23 +104,28 @@ export class ContractRepository extends BaseRepository {
   }
 
   async saveExpertOtp(id: string, otpHash: string, expiry: Date): Promise<void> {
-    await this.prisma.contract.update({
-      where: { id },
+    const result = await this.prisma.contract.updateMany({
+      where: { id, lead: null },
       data: { expertOtpHash: otpHash, expertOtpExpiry: expiry },
     });
+    if (!result.count) throw new ForbiddenException("OTP is unavailable for Sales contracts");
   }
 
   async saveStudentOtp(id: string, otpHash: string, expiry: Date): Promise<void> {
-    await this.prisma.contract.update({
-      where: { id },
+    const result = await this.prisma.contract.updateMany({
+      where: { id, lead: null },
       data: { studentOtpHash: otpHash, studentOtpExpiry: expiry },
     });
+    if (!result.count) throw new ForbiddenException("OTP is unavailable for Sales contracts");
   }
 
   /** Atomically records the expert signature and durable student notification after checking ownership. */
   async expertSign(id: string, expertUserId: number): Promise<SafeContract> {
     return leadTransaction(this.prisma, async tx => {
-      await assertContractAccess(tx, id, expertUserId, "manage");
+      const actor = await assertContractAccess(tx, id, expertUserId, "manage");
+      if (actor.isAdmin || (await tx.lead.findUnique({ where: { contractId: id }, select: { id: true } }))) {
+        throw new ForbiddenException("Legacy signing cannot record a company signature for Sales");
+      }
       const contract = await tx.contract.findUniqueOrThrow({ where: { id } });
       if (contract.status !== ContractStatus.PENDING_EXPERT) throw new ConflictException("Contract has already changed");
       const signed = await tx.contract.update({
@@ -146,16 +154,10 @@ export class ContractRepository extends BaseRepository {
     return leadTransaction(this.prisma, async tx => {
       const lead = await tx.lead.findUnique({ where: { contractId: id } });
       const contract = await tx.contract.findUniqueOrThrow({ where: { id } });
-      if (contract.status !== ContractStatus.PENDING_STUDENT || (lead && lead.status !== "CONTRACT_PENDING")) throw new ConflictException("Contract has already changed");
+      if (lead) throw new ForbiddenException("Legacy signing cannot record a client signature for Sales");
+      if (contract.status !== ContractStatus.PENDING_STUDENT) throw new ConflictException("Contract has already changed");
       if (expectedOtpHash && (contract.studentOtpHash !== expectedOtpHash || !contract.studentOtpExpiry || contract.studentOtpExpiry < new Date()))
         throw new ConflictException("Signing code has changed or expired");
-      if (lead) {
-        if (!lead.assignedExpertUserId || contract.signedByUserId !== lead.assignedExpertUserId) throw new ConflictException("Contract signer must match the assigned expert");
-        const expert = await tx.consultantProfile.findUnique({ where: { userId: lead.assignedExpertUserId } });
-        if (!expert) throw new ConflictException("Expert profile is missing");
-        const portrait = await tx.studentPortrait.findUniqueOrThrow({ where: { userId: contract.studentId } });
-        if (portrait.consultantProfileId && portrait.consultantProfileId !== expert.id) throw new ConflictException("Student is now assigned to another expert");
-      }
       const signed = await tx.contract.update({
         where: { id },
         data: { ...data, status: ContractStatus.SIGNED, studentSignedAt: new Date(), studentOtpHash: null, studentOtpExpiry: null },
@@ -199,10 +201,13 @@ export class ContractRepository extends BaseRepository {
       ...(data.serviceEndDate && { serviceEndDate: data.serviceEndDate }),
     };
     return leadTransaction(this.prisma, async tx => {
-      await assertContractAccess(tx, id, actorId, "meta");
+      const actor = await assertContractAccess(tx, id, actorId, "meta");
+      if (actor.isAdmin || (await tx.lead.findUnique({ where: { contractId: id }, select: { id: true } }))) {
+        throw new ForbiddenException("Commercial Sales terms are managed on the assigned draft");
+      }
       const contract = await tx.contract.findUniqueOrThrow({ where: { id } });
       if (contract.status === ContractStatus.SIGNED || contract.status === ContractStatus.PAID) throw new BadRequestException("Cannot update a fully signed contract");
-      if (contract.studentSignedAt) throw new ConflictException("Manually signed terms cannot be changed");
+      if (contract.studentSignedAt || contract.expertSignedAt) throw new ConflictException("Signed terms cannot be changed");
       const terms =
         data.price !== undefined || data.currency !== undefined || data.paymentType !== undefined || data.installmentCount !== undefined
           ? commercialTerms(

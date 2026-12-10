@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException, StreamableFile } from "@nestjs/common";
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, StreamableFile } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { CreateBucketCommand, GetObjectCommand, HeadBucketCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { randomUUID } from "node:crypto";
@@ -40,6 +40,7 @@ export class ContractScanService {
     if (!mime || mime !== file.mimetype || file.buffer.length > 10 * 1024 * 1024) throw new BadRequestException("Upload a PDF, JPEG or PNG scan up to 10 MB");
     const assertSigned = async (tx: Parameters<typeof ownedContract>[0]) => {
       const result = await ownedContract(tx, id, actorId, isAdmin);
+      if (result.lead) throw new ForbiddenException("Sales signature evidence is recorded on the approved version");
       if (!["SIGNED", "PAID"].includes(result.contract.status)) throw new ConflictException("Attach scans after contract confirmation");
       return result.contract;
     };

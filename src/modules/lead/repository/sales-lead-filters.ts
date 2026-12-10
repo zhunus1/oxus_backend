@@ -30,29 +30,30 @@ export function questionnaireCity() {
 export const cityAnswerJoin = () => Prisma.sql`CROSS JOIN LATERAL (SELECT ${snapshotAnswer(CITY_ANSWER_JSON_PATH)} AS city) AS answers`;
 
 /** City buckets and list pages must use the same filter and visibility rules. */
-export function matchingSalesLeads(managerId: number, query: SalesLeadFiltersDto, cities = false) {
+export function matchingSalesLeads(managerId: number, query: SalesLeadFiltersDto, cities = false, readAll = false) {
   const withCity = cities || !!query.city;
   const conditions = [Prisma.sql`lead."deletedAt" IS NULL`];
-  const owned = Prisma.sql`lead."assignedSalesManagerId" = ${managerId}`;
-  const withoutOpenReview = Prisma.sql`NOT EXISTS (SELECT 1 FROM public."SalesMigrationReview" r WHERE r."leadId" = lead.id AND r."resolvedAt" IS NULL)`;
+  const owned = readAll ? Prisma.sql`true` : Prisma.sql`lead."assignedSalesManagerId" = ${managerId}`;
   if (withCity || query.branchCode || query.contactChannel || (query.status && query.status !== "NEW")) {
     conditions.push(owned);
   } else {
     conditions.push(Prisma.sql`(${owned} OR (
       lead."assignedSalesManagerId" IS NULL AND lead.status = 'NEW'
       AND lead."inquiryType" IS DISTINCT FROM 'SCHOOL_BASE' AND lead."salesStage" IS DISTINCT FROM 'SCHOOL_BASE'
-      AND ${withoutOpenReview}
     ))`);
   }
   if (query.status) conditions.push(Prisma.sql`lead.status = ${query.status}::"LeadStatus"`);
-  if (query.salesStage) conditions.push(withoutOpenReview);
   if (query.salesStage === "UNPROCESSED") {
-    conditions.push(Prisma.sql`(lead."assignedSalesManagerId" IS NULL OR lead."salesStage" = 'UNPROCESSED')`);
+    conditions.push(
+      readAll
+        ? Prisma.sql`(lead."salesStage" = 'UNPROCESSED' OR (lead."salesStage" IS NULL AND lead."assignedSalesManagerId" IS NULL AND lead.status = 'NEW' AND lead."inquiryType" IS DISTINCT FROM 'SCHOOL_BASE'))`
+        : Prisma.sql`(lead."assignedSalesManagerId" IS NULL OR lead."salesStage" = 'UNPROCESSED')`,
+    );
   } else if (query.salesStage) {
     conditions.push(owned, Prisma.sql`lead."salesStage" = ${query.salesStage}::"SalesStage"`);
   }
   if (query.branchCode) conditions.push(Prisma.sql`lead."branchCode" = ${query.branchCode}`);
-  if (query.source) conditions.push(Prisma.sql`lead."originSourceId" = (SELECT id FROM public."LeadSource" WHERE code = ${query.source})`);
+  if (query.source) conditions.push(Prisma.sql`COALESCE(lead."sourceId", lead."originSourceId") = (SELECT id FROM public."LeadSource" WHERE code = ${query.source})`);
   if (query.contactChannel) conditions.push(Prisma.sql`lead."contactChannel" = ${query.contactChannel}::"LeadContactChannel"`);
   const search = query.search?.trim();
   if (search) {

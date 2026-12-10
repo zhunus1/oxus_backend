@@ -1,13 +1,7 @@
-import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from "@nestjs/common";
-import { Prisma } from "generated/prisma/client";
-import { ConfirmManualContractDto } from "../api/dto/manual-contract.dto";
-import { commercialTerms, installmentSchedule, pastPaymentDate } from "./manual-contract";
-import { assertHistoricalBenefits } from "./historical-contract-benefits";
+import { ForbiddenException, NotFoundException } from "@nestjs/common";
+import type { Prisma } from "generated/prisma/client";
 import { assertContractAccess } from "./contract-access";
-import { contractJourneyMilestone } from "./contract-journey";
 import { contractInternalOmit } from "./contract-read";
-import { USER_JOURNEY_EVENT } from "src/modules/user-journey/user-journey.constants";
-import { grantContractBenefits } from "./grant-contract-benefits";
 
 export const manualContractRead = {
   include: { installments: { orderBy: { number: "asc" } } },
@@ -24,77 +18,4 @@ export async function ownedContract(tx: Prisma.TransactionClient, id: string, ac
   const portrait = await tx.studentPortrait.findUnique({ where: { userId: contract.studentId }, include: { assignedExpert: { select: { userId: true } } } });
   const ownerId = portrait?.assignedExpert?.userId ?? (lead?.status === "CONTRACT_PENDING" ? lead.assignedExpertUserId : null);
   return { contract, lead, portrait, expertUserId: ownerId ?? (actor.isAdmin ? null : actorId) };
-}
-
-/** Called only inside a serializable transaction. A signature alone never grants benefits. */
-export async function confirmManualContract(tx: Prisma.TransactionClient, id: string, actorId: number, dto: ConfirmManualContractDto, isAdmin = false) {
-  const { contract, lead, portrait, expertUserId } = await ownedContract(tx, id, actorId, isAdmin);
-  if (contract.manualConfirmedAt) {
-    const first = contract.installments[0];
-    if (
-      !first?.paidAt ||
-      first.paidAt.getTime() !== pastPaymentDate(dto.paidAt, "paidAt").getTime() ||
-      !first.amount.equals(dto.amount) ||
-      (dto.signedAt && contract.studentSignedAt?.getTime() !== pastPaymentDate(dto.signedAt, "signedAt").getTime())
-    )
-      throw new ConflictException("Contract already confirmed with different signature or payment details");
-    return contract;
-  }
-  if (contract.status === "PAID") throw new ConflictException("This historical contract is already fully paid");
-  if (contract.status === "SIGNED" && (!lead || lead.status === "CONVERTED" || contract.supportStartedAt)) await assertHistoricalBenefits(tx, contract, portrait);
-  if (lead && !["CONTRACT_PENDING", "CONVERTED"].includes(lead.status)) throw new ConflictException("Lead is not awaiting contract confirmation");
-  const signature = dto.signedAt ?? contract.studentSignedAt;
-  if (!signature) throw new BadRequestException("Confirm the manual signature first");
-  const signedAt = pastPaymentDate(signature, "signedAt");
-  const paidAt = pastPaymentDate(dto.paidAt, "paidAt");
-  const terms = commercialTerms(contract.price, contract.currency, contract.subscriptionTier, contract.paymentType ?? "FULL", contract.installmentCount ?? undefined, true, true);
-  const schedule = installmentSchedule(contract.price, terms.installmentCount, paidAt);
-  if (!new Prisma.Decimal(dto.amount).equals(schedule[0].amount)) throw new BadRequestException(`First payment must equal ${schedule[0].amount.toString()} ${contract.currency}`);
-  const expert = expertUserId ? await tx.consultantProfile.findUnique({ where: { userId: expertUserId } }) : null;
-  if (lead && !expert) throw new ConflictException("Expert profile is missing");
-  if (portrait?.consultantProfileId && portrait.consultantProfileId !== expert?.id) throw new ConflictException("Student belongs to another expert");
-  const now = new Date();
-  await tx.contractInstallment.createMany({
-    data: schedule.map((item, index) => ({
-      ...item,
-      contractId: id,
-      ...(index === 0 ? { paidAt, confirmedAt: now, confirmedByUserId: actorId } : {}),
-    })),
-  });
-  if (!lead && contract.status !== "SIGNED") await grantContractBenefits(tx, contract, expert?.id);
-  await contractJourneyMilestone(tx, contract.studentId, USER_JOURNEY_EVENT.CONTRACT_SIGNED, signedAt, { contractId: id, actorUserId: actorId, manual: true });
-  await contractJourneyMilestone(tx, contract.studentId, USER_JOURNEY_EVENT.PAYMENT_COMPLETED, paidAt, {
-    contractId: id,
-    actorUserId: actorId,
-    manual: true,
-    installmentNumber: 1,
-    amount: schedule[0].amount.toString(),
-    currency: contract.currency,
-  });
-  await tx.auditLog.create({
-    data: {
-      userId: actorId,
-      action: "CONTRACT_MANUALLY_CONFIRMED",
-      entityType: "User",
-      entityId: contract.studentId,
-      details: { contractId: id, signedAt: signedAt.toISOString(), paidAt: paidAt.toISOString(), amount: dto.amount },
-    },
-  });
-  return tx.contract.update({
-    where: { id },
-    data: {
-      ...terms,
-      status: terms.installmentCount === 1 ? "PAID" : "SIGNED",
-      paidAt: terms.installmentCount === 1 ? paidAt : null,
-      studentSignedAt: signedAt,
-      expertSignedAt: contract.expertSignedAt ?? signedAt,
-      signedByUserId: contract.signedByUserId ?? lead?.assignedExpertUserId ?? expertUserId,
-      manualConfirmedAt: now,
-      studentOtpHash: null,
-      studentOtpExpiry: null,
-      expertOtpHash: null,
-      expertOtpExpiry: null,
-    },
-    ...manualContractRead,
-  });
 }

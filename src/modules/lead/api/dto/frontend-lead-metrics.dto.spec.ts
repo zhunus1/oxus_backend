@@ -9,7 +9,7 @@ describe.each([ExpressSubmissionDto, CreateManualLeadV2Dto, SaveCalculatorAnswer
     locale: "ru",
     role: "student",
     schoolName: "School 125",
-    grade: 10,
+    grade: Dto === CreateManualLeadV2Dto ? "10 класс" : 10,
     firstName: "Student",
     lastName: "Test",
     name: "Student Test",

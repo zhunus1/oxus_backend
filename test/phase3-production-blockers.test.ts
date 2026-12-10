@@ -14,11 +14,13 @@ import { Logger, ValidationPipe, type INestApplication } from "@nestjs/common";
 import request from "supertest";
 import { useContainer } from "class-validator";
 import type { PrismaService as PrismaServiceType } from "../src/database/prisma.service";
+import { approveContractFileFixture, assignedContractFixture, commercialActorFixture, finishSalesContract, heldConsultation, salesSignatureFixture } from "./sales-fixtures";
 
 const built = createRequire(resolve("package.json"));
 const klass = (path: string, name: string) => built(`./dist/src/${path}.js`)[name];
 const PrismaService = klass("database/prisma.service", "PrismaService");
 const LeadContractService = klass("modules/lead/service/lead-contract.service", "LeadContractService");
+const SalesPaymentService = klass("modules/lead/service/sales-payment.service", "SalesPaymentService");
 const ExpertLeadService = klass("modules/lead/service/expert-lead.service", "ExpertLeadService");
 const ExpertLeadController = klass("modules/lead/api/expert-lead.controller", "ExpertLeadController");
 const LeadGuestMeetingService = klass("modules/lead/service/lead-guest-meeting.service", "LeadGuestMeetingService");
@@ -42,7 +44,8 @@ const originalSecret = process.env.JWT_SECRET;
 const realtime = { emitLeadUpdated() {}, emitExpertLeadUpdated() {} };
 const invitations = { async enqueue() {} };
 const contracts = new LeadContractService(prisma, realtime, invitations);
-const manual = new ManualContractService(prisma, realtime);
+const manual = new ManualContractService(prisma);
+const payments = new SalesPaymentService(prisma, realtime);
 const leads = new ExpertLeadService(prisma, realtime);
 const repo = Object.assign(new ContractRepository(), { prisma });
 let seq = randomInt(1000000, 8000000);
@@ -71,9 +74,17 @@ async function user(code: string) {
   if (code === "EXPERT") await prisma.consultantProfile.create({ data: { userId: user.id, isActive: true } });
   return user;
 }
+let salesManager: number;
 async function fixture(overrides = {}, parent = false) {
   const lead = await prisma.lead.create({
-    data: { assignedExpertUserId: expert, status: "RECALL", role: parent ? "parent" : "student", displayName: "Original parent name", email: `${runId}-parent@example.test` },
+    data: {
+      assignedExpertUserId: expert,
+      status: "RECALL",
+      role: parent ? "parent" : "student",
+      displayName: "Original parent name",
+      email: `${runId}-parent@example.test`,
+      expertCalls: { create: heldConsultation(expert, salesManager) },
+    },
   });
   const dto = identity(overrides);
   return { lead, dto, path: `/expert/leads/${lead.id}/contract` };
@@ -85,7 +96,9 @@ function http(id: number, method: "get" | "post" | "patch", path: string) {
 }
 async function prepare(overrides = {}) {
   const f = await fixture(overrides);
-  await http(expert, "post", f.path).send(f.dto).expect(201);
+  const preparerId = await assignedContractFixture(prisma, f.lead.id, f.dto);
+  await contracts.prepareAssigned(preparerId, f.lead.id, f.dto);
+  await approveContractFileFixture(prisma, f.lead.id);
   return f;
 }
 before(async () => {
@@ -99,7 +112,9 @@ before(async () => {
     update: {},
   });
   await prisma.role.update({ where: { code: "EXPERT" }, data: { permissions: { connect: { id: permission.id } } } });
+  await prisma.role.upsert({ where: { code: "SALES_MANAGER" }, create: { code: "SALES_MANAGER", name: "Sales manager" }, update: {} });
   expert = (await user("EXPERT")).id;
+  salesManager = (await user("SALES_MANAGER")).id;
   otherExpert = (await user("EXPERT")).id;
   admin = (await user("ADMIN")).id;
   const module = await Test.createTestingModule({
@@ -187,11 +202,11 @@ test("R08 direct repository calls and concurrent retries cannot create FREE", as
   }
   assert.equal(await prisma.contract.count({ where: { studentId: student.id } }), 0);
 });
-for (const [tier, price, slots] of [
-  ["EXPERT_MENTORSHIP", 1500000, 10],
-  ["AI_ROADMAP", 750000, 3],
+for (const [tier, price] of [
+  ["EXPERT_MENTORSHIP", 1500000],
+  ["AI_ROADMAP", 750000],
 ] as const)
-  test(`R08 valid ${tier} at ${price}: creation, metadata protection and concurrent confirmation`, async () => {
+  test(`R08 valid ${tier} at ${price}: creation, metadata protection and rejection of obsolete confirmation`, async () => {
     const { student } = await assignedStudent();
     const result = await http(expert, "post", "/contracts").send({ studentId: student.id, price, currency: "KZT", subscriptionTier: tier }).expect(201);
     const c = result.body.contract ?? result.body;
@@ -199,37 +214,41 @@ for (const [tier, price, slots] of [
     assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: c.id } })).subscriptionTier, tier);
     await http(expert, "patch", `/contracts/${c.id}/meta`).send({ price: 0 }).expect(400);
     const results = await Promise.all([expert, expert].map(actor => http(actor, "post", `/contracts/${c.id}/confirm-manual`).send({ ...receipt, amount: price })));
-    for (const r of results) assert.equal(r.status, 201, JSON.stringify(r.body));
-    assert.equal(results[0].body.status, "PAID");
-    assert.equal((await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: student.id } })).subscription, tier);
-    assert.equal((await prisma.studentPackage.findFirstOrThrow({ where: { studentId: student.id } })).totalSlots, slots);
-    assert.equal(await prisma.contractInstallment.count({ where: { contractId: c.id } }), 1);
+    for (const r of results) assert.equal(r.status, 403, JSON.stringify(r.body));
+    assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: c.id } })).status, "PENDING_EXPERT");
+    assert.equal(await prisma.studentPackage.count({ where: { studentId: student.id } }), 0);
+    assert.equal(await prisma.contractInstallment.count({ where: { contractId: c.id } }), 0);
   });
 test("R08 stored FREE terms cannot be confirmed or updated via direct calls", async () => {
   const { contract, student } = await historical();
   await prisma.contract.update({ where: { id: contract.id }, data: { status: "PENDING_EXPERT", studentSignedAt: null, subscriptionTier: "FREE" } });
   const before = await snapshot(student.id);
-  await assert.rejects(repo.updateMeta(contract.id, { price: 750000 }, admin), e => (e as any).getStatus() === 400);
-  await assert.rejects(manual.confirm(contract.id, admin, receipt), e => (e as any).getStatus() === 400);
+  await assert.rejects(repo.updateMeta(contract.id, { price: 750000 }, expert), e => (e as any).getStatus() === 400);
+  assert.throws(
+    () => manual.obsoleteConfirmation(),
+    e => (e as any).getStatus() === 403,
+  );
   assert.deepEqual(await snapshot(student.id), before);
 });
 test("R08 CRM validates direct prepare and stored draft again before account creation", async () => {
   const f = await fixture({ subscriptionTier: "FREE" });
-  await assert.rejects(contracts.prepare(expert, f.lead.id, f.dto), e => (e as any).getStatus() === 400);
+  const preparerId = await assignedContractFixture(prisma, f.lead.id, f.dto);
+  await assert.rejects(contracts.prepareAssigned(preparerId, f.lead.id, f.dto), e => (e as any).getStatus() === 400);
   const valid = await prepare();
   const draft = await prisma.leadContractDraft.findUniqueOrThrow({ where: { leadId: valid.lead.id } });
   await prisma.leadContractDraft.update({ where: { leadId: valid.lead.id }, data: { data: { ...(draft.data as any), subscriptionTier: "FREE" } } });
-  await assert.rejects(contracts.confirm(expert, valid.lead.id, receipt), e => (e as any).getStatus() === 400);
+  const company = await commercialActorFixture(prisma, "COMPANY_DIRECTOR");
+  await assert.rejects(contracts.sign(company.id, valid.lead.id, "COMPANY", await salesSignatureFixture(prisma, valid.lead.id)), e => (e as any).getStatus() === 400);
   assert.equal(await prisma.user.count({ where: { email: valid.dto.email } }), 0);
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: valid.lead.id } })).contractId, null);
 });
-test("R02 historical SIGNED with existing fully consumed benefits confirms without regrant", async () => {
+test("R02 historical SIGNED with fully consumed benefits cannot be reconfirmed or regranted", async () => {
   const { contract, student } = await historical("SIGNED", true);
   const before = await prisma.studentPackage.findMany({ where: { studentId: student.id } });
-  await http(expert, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(201);
-  await http(expert, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(201);
+  await http(expert, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(403);
+  await http(expert, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(403);
   assert.deepEqual(await prisma.studentPackage.findMany({ where: { studentId: student.id } }), before);
-  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: contract.id } })).status, "PAID");
+  assert.equal((await prisma.contract.findUniqueOrThrow({ where: { id: contract.id } })).status, "SIGNED");
 });
 test("R02 missing historical benefits: expert, ADMIN and concurrent retries fail closed without mutations", async () => {
   const { contract, student } = await historical();
@@ -237,8 +256,7 @@ test("R02 missing historical benefits: expert, ADMIN and concurrent retries fail
   for (let attempt = 0; attempt < 2; attempt++) {
     const results = await Promise.all([expert, admin].map(actor => http(actor, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt)));
     for (const r of results) {
-      assert.equal(r.status, 409);
-      assert.equal(r.body.code, "HISTORICAL_BENEFITS_REVIEW_REQUIRED");
+      assert.equal(r.status, 403);
     }
   }
   assert.deepEqual(await snapshot(student.id), before);
@@ -259,28 +277,26 @@ for (const anomaly of ["tier", "capacity", "usage", "owner", "multiple-contracts
     if (anomaly === "multiple-contracts")
       await prisma.contract.create({ data: { studentId: student.id, contractNumber: randomUUID(), price: 750000, currency: "KZT", subscriptionTier: "AI_ROADMAP" } });
     const before = await snapshot(student.id);
-    const r = await http(admin, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(409);
-    assert.equal(r.body.code, "HISTORICAL_BENEFITS_REVIEW_REQUIRED");
+    await http(admin, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(403);
     assert.deepEqual(await snapshot(student.id), before);
   });
-test("R02 historical PAID keeps its existing conflict policy", async () => {
+test("R02 historical PAID keeps its original financial facts", async () => {
   const { contract, student } = await historical("PAID");
   const before = await snapshot(student.id);
-  const r = await http(admin, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(409);
-  assert.match(r.body.message, /already fully paid/);
+  await http(admin, "post", `/contracts/${contract.id}/confirm-manual`).send(receipt).expect(403);
   assert.deepEqual(await snapshot(student.id), before);
 });
 test("R02 new manual SIGNED installments and first-receipt retry remain valid after transfer", async () => {
   const f = await prepare({ paymentType: "INSTALLMENT", installmentCount: 2 });
   const body = { ...receipt, amount: 750000 };
-  const r = await http(expert, "post", `${f.path}/confirm`).send(body).expect(201);
-  const c = r.body.contract;
+  const { contract: c, lead } = await finishSalesContract(prisma, contracts, payments, f.lead.id, body);
   assert.equal(c.status, "SIGNED");
-  assert.ok(c.manualConfirmedAt);
   const next = await prisma.consultantProfile.findUniqueOrThrow({ where: { userId: otherExpert } });
   await prisma.studentPortrait.update({ where: { userId: c.studentId }, data: { consultantProfileId: next.id } });
-  await http(otherExpert, "post", `/contracts/${c.id}/confirm-manual`).send(body).expect(201);
-  await http(otherExpert, "post", `/contracts/${c.id}/installments/2/confirm`).send({ amount: 750000, paidAt: "2026-02-28T10:00:00Z" }).expect(201);
+  await http(otherExpert, "post", `/contracts/${c.id}/confirm-manual`).send(body).expect(403);
+  const director = await commercialActorFixture(prisma, "SALES_DIRECTOR");
+  const additional = await payments.register(lead.assignedSalesManagerId, lead.id, { reference: randomUUID(), amount: 750000, currency: "KZT", paidAt: "2026-02-28T10:00:00Z" });
+  await payments.confirm(director.id, lead.id, additional.id);
   const paid = await prisma.contract.findUniqueOrThrow({ where: { id: c.id }, include: { lead: { select: { status: true } } } });
   assert.equal(paid.status, "PAID");
   assert.equal(paid.supportStartedAt, null);

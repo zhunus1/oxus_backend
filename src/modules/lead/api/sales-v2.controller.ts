@@ -1,6 +1,7 @@
+import { salesCreateDealResponse } from "src/common/openapi/flow-responses";
 import { SalesLeadService } from "../service/sales-lead.service";
 import { Body, Controller, Delete, Get, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
-import { ApiCreatedResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
+import { ApiBearerAuth, ApiCreatedResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import type { UserRequest } from "src/modules/admin/auth/api/dtos/user-request";
 import { JwtAuthGuard } from "src/modules/admin/auth/rbac/auth.guard";
 import { Permissions } from "src/modules/admin/auth/rbac/permissions.decorator";
@@ -8,7 +9,7 @@ import { Roles } from "src/modules/admin/auth/rbac/roles.decorator";
 import { RolesGuard } from "src/modules/admin/auth/rbac/roles.guard";
 import { GetAvailableSlotsDto } from "src/modules/expert-schedule/api/dto/get-available-slots.dto";
 import { LEAD_PERMISSION, SALES_MANAGER_ROLE } from "../domain/lead.constants";
-import { salesLeadTitle, salesQueuePreview } from "../domain/sales-lead-display";
+import { salesQueuePreview } from "../domain/sales-lead-display";
 import { CalculatorQuestionnaireService } from "../service/calculator-questionnaire.service";
 import { ManualLeadV2Service } from "../service/manual-lead-v2.service";
 import { LeadAvailabilityService } from "../service/lead-availability.service";
@@ -17,6 +18,7 @@ import { CalculatorAnswersDto, CreateManualLeadV2Dto, PreviewLeadMeetingDto, Sav
 
 /** Exposes Sales-only questionnaire and consultation workflows using existing lead permissions. */
 @ApiTags("Sales v2")
+@ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Roles(SALES_MANAGER_ROLE)
 @Controller("sales/v2")
@@ -53,9 +55,10 @@ export class SalesV2Controller {
   @ApiOperation({
     summary: "Create a manual lead",
     description:
-      "Provide phone or email. UNPROCESSED creates a shared queue entry; ASSIGNED assigns it to the caller. SCHOOL_BASE requires a school and student name or ID. IN_PROGRESS requires confirmed interest, a request, qualification and a next action with a future deadline. Repeated inquiries for an identified student, admission year and service are recorded on the existing sale. If providing frontend questionnaire results, send score, percent and universities together.",
+      "Provide phone or email. UNPROCESSED creates a shared queue entry; ASSIGNED assigns it to the caller. SCHOOL_BASE requires a school and student name or ID. IN_PROGRESS requires confirmed interest, a request, qualification and a next action with a future deadline. decisionParticipants may be added during creation or on the lead later. Repeated inquiries for an identified student, admission year and service are recorded on the existing sale. If providing frontend questionnaire results, send score, percent and universities together.",
   })
   @ApiCreatedResponse({
+    schema: salesCreateDealResponse,
     description:
       "Returns { created: true, lead } with a shared queue preview or the caller's deal. A repeat returns { created: false }, with the existing lead ID only for its owner.",
   })
@@ -65,7 +68,7 @@ export class SalesV2Controller {
       return result.lead.assignedSalesManagerId === req.user.id ? { created: false, lead: { id: result.lead.id } } : { created: false };
     }
     const { lead } = result;
-    return { created: true, lead: lead.assignedSalesManagerId === req.user.id ? { ...lead, title: salesLeadTitle(lead) } : salesQueuePreview(lead) };
+    return { created: true, lead: lead.assignedSalesManagerId === req.user.id ? lead : salesQueuePreview(lead) };
   }
   /** Saves a questionnaire snapshot for the authenticated manager owned lead. */
   @Patch("leads/:id/questionnaire")
@@ -100,7 +103,8 @@ export class SalesV2Controller {
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
   @ApiOperation({
     summary: "Preview a 60-minute consultation",
-    description: "If requiresExpertConfirmation is true, wait for the expert to confirm before sending the invitation to the family.",
+    description:
+      "The lead needs the student's name and city, admission year, decision participants, inquiry request and QUALIFIED result. Incomplete qualification returns 409 with code LEAD_QUALIFICATION_INCOMPLETE and a fields array. If requiresExpertConfirmation is true, wait for the expert to confirm before sending the invitation to the family.",
   })
   preview(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: PreviewLeadMeetingDto) {
     return this.meetings.preview(req.user.id, id, dto);
@@ -108,6 +112,7 @@ export class SalesV2Controller {
   /** Books the referenced preview after rechecking ownership and availability. */
   @Post("leads/:id/meetings")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
+  @ApiOperation({ summary: "Book a consultation", description: "Rechecks the lead's current qualification and expert availability before booking the preview." })
   save(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: SaveLeadMeetingDto) {
     return this.meetings.savePreview(req.user.id, id, dto.invitationId);
   }
