@@ -1,6 +1,7 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
 import { Prisma, type NotificationLog } from "generated/prisma/client";
-import { pageBounds, type PageQueryDto } from "src/common/dto/page-query.dto";
+import { listActiveSalesManagers } from "../repository/active-sales-managers";
+import type { PageQueryDto } from "src/common/dto/page-query.dto";
 import { PrismaService } from "src/database/prisma.service";
 import type { AssignSchoolLeadsDto } from "../api/dto/sales/assign-school-leads.dto";
 import { SCHOOL_IMPORT_MAX_ROWS } from "../api/dto/sales/school-lead-import.dto";
@@ -58,19 +59,10 @@ export class SchoolLeadAssignmentService {
   ) {}
 
   managers(actorId: number, query: PageQueryDto) {
-    const { page, limit, skip } = pageBounds(query);
     return this.prisma.$transaction(
       async tx => {
         await this.requireDirector(tx, actorId);
-        const data = await tx.user.findMany({
-          where: activeSalesManager,
-          select: { id: true, firstname: true, lastname: true },
-          orderBy: [{ lastname: "asc" }, { id: "asc" }],
-          skip,
-          take: limit,
-        });
-        const total = await tx.user.count({ where: activeSalesManager });
-        return { data, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+        return listActiveSalesManagers(tx, query);
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
     );

@@ -16,6 +16,10 @@ type LeadCreationInput = LeadSubmissionInput & {
   createdByUserId?: number;
   workflow?: Pick<
     Prisma.LeadUncheckedCreateInput,
+    | "id"
+    | "status"
+    | "rejectedAt"
+    | "consultationDate"
     | "salesStage"
     | "assignedSalesManagerId"
     | "acceptedAt"

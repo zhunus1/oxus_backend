@@ -107,7 +107,7 @@ export function reportScope(query: SalesReportsQueryDto, current = false, cohort
       SELECT record.* FROM (
         SELECT l.id, l."createdAt" AS created_at, l."acceptedAt" AS accepted_at, l."originSourceId" AS source_id,
           l."assignedSalesManagerId" AS owner_id, l."assignedExpertUserId" AS expert_id, l."studentId" AS student_id,
-          l."contractId" AS contract_id, l."salesStage"::text AS stage, l.status::text, l."branchCode" AS branch,
+          l."contractId" AS contract_id, l."legacyPrepaymentMarker" AS legacy_prepayment_marker, l."salesStage"::text AS stage, l.status::text, l."branchCode" AS branch,
           COALESCE(origin.school_name, l."schoolName") AS school, COALESCE(origin.batch_id, assignment."batchId") AS batch_id,
           COALESCE(origin.acquired_at, l."createdAt") AS cohort_at,
           CASE WHEN l."inquiryType" = 'SCHOOL_BASE' OR origin.batch_id IS NOT NULL OR (l."inquiryType" IS NULL AND l."salesStage" = 'SCHOOL_BASE')

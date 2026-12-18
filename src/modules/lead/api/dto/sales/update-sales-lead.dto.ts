@@ -7,7 +7,7 @@ import { LEAD_SOURCE, SALES_DESIGN_LEAD_SOURCES, SALES_OFFICE_CODES } from "../.
 const trim = ({ value }: { value: unknown }) => (typeof value === "string" ? value.trim() : value);
 
 export class UpdateSalesLeadDto {
-  @ApiPropertyOptional({ type: String, nullable: true, description: "Editable deal name. Null restores Заявка №ID. The automatic title is independent." })
+  @ApiPropertyOptional({ type: String, nullable: true, description: "Editable deal name. Omit on creation to use the automatic title. Send null on update to restore it." })
   @IsOptional()
   @Transform(trim)
   @IsString()

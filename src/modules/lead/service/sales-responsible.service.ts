@@ -1,11 +1,21 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from "@nestjs/common";
-import type { Prisma } from "generated/prisma/client";
+import { Prisma } from "generated/prisma/client";
+import type { PageQueryDto } from "src/common/dto/page-query.dto";
+import { listActiveSalesManagers } from "../repository/active-sales-managers";
 import { PrismaService } from "src/database/prisma.service";
 import { WazzupAccessService } from "src/modules/wazzup/wazzup-access.service";
 import { CONSULTATION_CONFIRMATION_REMINDER, SALES_CONSULTATION_TASK_KINDS } from "../domain/consultation-tasks";
 import { PAUSE_NEXT_PREFIX, PAUSE_RETURN_NOTIFICATION, PAUSE_RETURN_PREFIX } from "../domain/deal-pause";
 import { FIRST_CONTACT_TASK } from "../domain/first-contact-task";
-import { PAYMENT_CONTROL_TASK_PREFIX, activeSalesManager, LEAD_ACTIVITY, LEAD_PERMISSION, SALES_DIRECTOR_ROLE, SALES_HANDOFF_MATERIALS_TASK } from "../domain/lead.constants";
+import {
+  PAYMENT_CONTROL_TASK_PREFIX,
+  activeSalesManager,
+  LEAD_ACTIVITY,
+  LEAD_PERMISSION,
+  SALES_DIRECTOR_ROLE,
+  SALES_MANAGER_ROLE,
+  SALES_HANDOFF_MATERIALS_TASK,
+} from "../domain/lead.constants";
 import { leadTransaction } from "../domain/lead-transaction";
 import { LEAD_RESPONSIBLE_ASSIGNED } from "../domain/notification-payload";
 import { CONTACT_FOLLOW_UP_PREFIX } from "../domain/sales-contact-restriction";
@@ -32,19 +42,33 @@ export class SalesResponsibleService {
     private readonly wazzup: WazzupAccessService,
   ) {}
 
+  managers(actorId: number, query: PageQueryDto) {
+    return this.prisma.$transaction(
+      async tx => {
+        await this.requireReassignment(tx, actorId);
+        return listActiveSalesManagers(tx, query);
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
+  }
+
+  private async requireReassignment(tx: Prisma.TransactionClient, actorId: number) {
+    const actor = await tx.user.findFirst({
+      where: {
+        id: actorId,
+        deletedAt: null,
+        role: { code: { in: [SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE] }, deletedAt: null, permissions: { some: { code: LEAD_PERMISSION.REASSIGN, deletedAt: null } } },
+      },
+      select: { id: true },
+    });
+    if (!actor) throw new ForbiddenException("Sales deal reassignment permission required");
+  }
+
   async change(actorId: number, leadId: number, dto: { expectedManagerId: number; managerId: number; requestId: string }) {
     const { expectedManagerId, managerId } = dto;
     const requestId = dto.requestId.toLowerCase();
     const result = await leadTransaction(this.prisma, async tx => {
-      const actor = await tx.user.findFirst({
-        where: {
-          id: actorId,
-          deletedAt: null,
-          role: { code: SALES_DIRECTOR_ROLE, deletedAt: null, permissions: { some: { code: LEAD_PERMISSION.REASSIGN, deletedAt: null } } },
-        },
-        select: { id: true },
-      });
-      if (!actor) throw new ForbiddenException("Sales deal reassignment permission required");
+      await this.requireReassignment(tx, actorId);
 
       const lead = await tx.lead.findFirst({
         where: { id: leadId, deletedAt: null },

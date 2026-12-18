@@ -77,7 +77,7 @@ export class SalesPaymentService {
       const now = new Date();
       const receipt = await tx.leadPaymentReceipt.update({ where: { id: receiptId }, data: { confirmedAt: now, confirmedById: actorId } });
 
-      if (lead.salesStage === "POTENTIAL_CLIENT" || (lead.status === "CONTRACT_PENDING" && lead.salesStage !== "PREPAYMENT_RECEIVED")) {
+      if (lead.salesStage !== "PREPAYMENT_RECEIVED") {
         await recordSalesStageChange(tx, lead, actorId, "PREPAYMENT_RECEIVED", "PREPAYMENT_CONFIRMED", {
           receiptId,
           amount: receipt.amount.toString(),

@@ -1,8 +1,8 @@
 import type { Lead } from "generated/prisma/client";
 import { normalizePhoneNumber } from "./phone-number";
 
-function defaultTitle(id: number) {
-  return `Заявка №${id}`;
+export function defaultDealName(id: number) {
+  return `Сделка #${id}`;
 }
 
 function realName(value: string | null) {
@@ -15,11 +15,7 @@ export function salesStudentName(lead: Pick<Lead, "studentName" | "role" | "disp
 }
 
 export function salesQueuePreview(lead: Pick<Lead, "id" | "status" | "createdAt">) {
-  return { id: lead.id, status: lead.status, salesStage: "UNPROCESSED" as const, title: defaultTitle(lead.id), dealName: defaultTitle(lead.id), createdAt: lead.createdAt };
-}
-
-export function salesDealName(lead: Pick<Lead, "id" | "dealName">) {
-  return lead.dealName?.trim() || defaultTitle(lead.id);
+  return { id: lead.id, status: lead.status, salesStage: "UNPROCESSED" as const, title: defaultDealName(lead.id), dealName: defaultDealName(lead.id), createdAt: lead.createdAt };
 }
 
 /** Ambiguous historical answers remain in the submission, without an arbitrary working choice. */
@@ -30,9 +26,7 @@ export function salesCountryIds(value: unknown): number[] {
 
 export function salesLeadTitle(lead: Pick<Lead, "id" | "studentName" | "role" | "displayName">, city?: string | null, country?: string | null) {
   const studentName = salesStudentName(lead);
-  const parts = [studentName, city?.trim(), country?.trim()].filter(Boolean);
-  if (parts.length) return parts.join(" — ");
-  const displayName = realName(lead.displayName);
-  if (lead.role === "parent" && displayName) return `${displayName} (родитель)`;
-  return displayName || defaultTitle(lead.id);
+  const cityName = city?.trim();
+  const countryName = country?.trim();
+  return studentName && cityName && countryName ? `${studentName} — ${cityName} — ${countryName}` : defaultDealName(lead.id);
 }

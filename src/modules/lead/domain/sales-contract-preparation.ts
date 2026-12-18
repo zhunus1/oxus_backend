@@ -21,13 +21,16 @@ export const unsignedContractLead = {
   deletedAt: null,
   contractId: null,
   status: { in: ["RECALL", "CONTRACT_PENDING"] },
-  salesStage: { in: ["POTENTIAL_CLIENT", "PREPAYMENT_RECEIVED"] },
-  OR: [{ contractDraft: null }, { contractDraft: { signedAt: null } }],
+  AND: [{ OR: [{ salesStage: null }, { salesStage: { not: "CLOSED_LOST" } }] }, { OR: [{ contractDraft: null }, { contractDraft: { signedAt: null } }] }],
 } satisfies Prisma.LeadWhereInput;
 
 export const acceptedContractOfferActivity = {
   type: LEAD_ACTIVITY.SALES_STAGE_CHANGED,
-  AND: [{ metadata: { path: ["to"], equals: "POTENTIAL_CLIENT" } }, { metadata: { path: ["reason"], equals: "OFFER_ACCEPTED" } }],
+  AND: [
+    { metadata: { path: ["to"], equals: "POTENTIAL_CLIENT" } },
+    { metadata: { path: ["reason"], equals: "OFFER_ACCEPTED" } },
+    { metadata: { path: ["evidence", "offer", "packageName"], string_contains: "" } },
+  ],
 } satisfies Prisma.LeadActivityWhereInput;
 
 export async function requireHeldConsultationForContract(tx: Prisma.TransactionClient, leadId: number) {
@@ -71,7 +74,6 @@ export async function findRecordedContractOffer(tx: Prisma.TransactionClient, le
 }
 
 export function findAgreedContractOffer(tx: Prisma.TransactionClient, lead: Pick<Lead, "id" | "salesStage">) {
-  if (lead.salesStage !== "POTENTIAL_CLIENT" && lead.salesStage !== "PREPAYMENT_RECEIVED") return null;
   return findRecordedContractOffer(tx, lead.id);
 }
 

@@ -273,7 +273,14 @@ test("current ownership, permissions and per-type restrictions apply to managers
   await message(row.phoneNumber!, "OUTBOUND");
   await task(row.id);
   await task(row.id, expert);
-  await feed(row.id, other).expect(404);
+  const accepted = await activity(row.id, "LEAD_ACCEPTED", { managerId: manager, salesStage: "ASSIGNED" });
+  const changed = await activity(row.id, "LEAD_SALES_STAGE_CHANGED", { from: "UNPROCESSED", to: "ASSIGNED" });
+  await db.notificationLog.create({
+    data: { leadId: row.id, userId: other, channel: "IN_APP", type: "LEAD_TASK_REMINDER", status: "SENT", content: "private", scheduledFor: at, sentAt: at },
+  });
+  const sharedIds = (data: any[]) => data.map(e => e.activityId).sort();
+  assert.deepEqual(sharedIds((await feed(row.id, other).expect(200)).body.data), [accepted.id, changed.id].sort());
+  const priorCursor = (await feed(row.id, manager, { limit: 1 }).expect(200)).body.meta.nextCursor;
   await feed(row.id, outsider).expect(404);
   await request(app.getHttpServer()).get(`/api/v1/sales/leads/${row.id}/activities`).expect(401);
   for (const actor of [director, company]) assert((await feed(row.id, actor).expect(200)).body.data.some((e: any) => e.type === "WAZZUP_MESSAGE"));
@@ -287,7 +294,8 @@ test("current ownership, permissions and per-type restrictions apply to managers
   assert(!(await feed(row.id).expect(200)).body.data.some((e: any) => e.type === "WAZZUP_MESSAGE"));
   assert((await feed(row.id, director).expect(200)).body.data.some((e: any) => e.type === "WAZZUP_MESSAGE"));
   await db.lead.update({ where: { id: row.id }, data: { assignedSalesManagerId: other } });
-  await feed(row.id).expect(404);
+  await feed(row.id, manager, { cursor: priorCursor }).expect(409);
+  assert.deepEqual(sharedIds((await feed(row.id).expect(200)).body.data), [accepted.id, changed.id].sort());
   assert((await feed(row.id, other).expect(200)).body.data.some((e: any) => e.type === "WAZZUP_MESSAGE"));
   await db.permission.update({ where: { code: "SALES_LEADS_READ_UNASSIGNED" }, data: { deletedAt: new Date() } });
   try {
@@ -315,7 +323,7 @@ test("callback creation returns the same computed deal name as the card", async 
   const response = (
     await http(manager, "post", `/sales/leads/${row.id}/callbacks`).send({ requestId: randomUUID(), scheduledFor: "2027-01-01T10:00:00.000Z", comment: "Follow up" }).expect(201)
   ).body;
-  assert.equal(response.lead.dealName, `Заявка №${row.id}`);
+  assert.equal(response.lead.dealName, `Сделка #${row.id}`);
   const card = (await http(manager, "get", `/sales/leads/${row.id}`).expect(200)).body;
   assert.equal(response.lead.title, card.title);
 });

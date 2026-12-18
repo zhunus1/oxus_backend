@@ -23,7 +23,7 @@ const consultationTypes = [
 ];
 const systemFields: Record<string, string[]> = {
   LEAD_CREATED: ["source"],
-  LEAD_ACCEPTED: ["managerId"],
+  LEAD_ACCEPTED: ["managerId", "salesStage"],
   LEAD_SALES_STAGE_CHANGED: ["from", "to", "reason"],
   LEAD_RESPONSIBLE_CHANGED: ["previousManagerId", "managerId", "transferredTaskCount", "transferredCallbackCount", "transferredConsultationCount"],
   LEAD_DETAILS_UPDATED: ["changes"],
@@ -76,13 +76,19 @@ function decodeCursor(value: string | undefined, leadId: number, actorId: number
 }
 
 /** A bounded UNION of event references, followed by batched page hydration. Nothing is persisted. */
-export async function salesTimeline(tx: Prisma.TransactionClient, actorId: number, leadId: number, expert: boolean, query: SalesTimelineQueryDto) {
+export async function salesTimeline(
+  tx: Prisma.TransactionClient,
+  actorId: number,
+  leadId: number,
+  { expert, colleague }: { expert: boolean; colleague: boolean },
+  query: SalesTimelineQueryDto,
+) {
   const limit = query.limit ?? 20;
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new BadRequestException("limit must be from 1 to 100");
   const cursor = decodeCursor(query.cursor, leadId, actorId);
-  const phones = expert ? [] : await visibleDealHistoryPhones(tx, actorId, leadId);
+  const phones = expert || colleague ? [] : await visibleDealHistoryPhones(tx, actorId, leadId);
   const scope = createHash("sha256")
-    .update(JSON.stringify([expert, ...phones.sort()]))
+    .update(JSON.stringify([colleague ? "colleague" : expert, ...phones.sort()]))
     .digest("hex");
   if (cursor && cursor.scope !== scope) throw new ConflictException("Timeline access scope changed; reload the timeline");
   const taskAccess = expert ? Prisma.sql`AND t."assigneeId"=${actorId}` : Prisma.empty;
@@ -92,11 +98,25 @@ export async function salesTimeline(tx: Prisma.TransactionClient, actorId: numbe
     AND (a.type NOT IN (${Prisma.join(taskTypes)}) OR EXISTS (SELECT 1 FROM "LeadTask" t WHERE t."leadId"=${leadId} AND t.id::text=a.metadata->>'taskId' ${taskAccess}))
     AND (a.type NOT IN (${Prisma.join(consultationTypes)}) OR EXISTS (SELECT 1 FROM "LeadExpertCall" c WHERE c."leadId"=${leadId} AND c.id::text=a.metadata->>'callId' ${callAccess}))`
     : Prisma.empty;
-  const branches = [
-    Prisma.sql`SELECT 'activity:'||a.id AS id,'activity' AS source,a.id::text AS "sourceId",'' AS phase,a."createdAt" AS "occurredAt",a."pinnedAt"
-      FROM "LeadActivity" a WHERE a."leadId"=${leadId} AND a.type IN (${Prisma.join(activityTypes)}) ${activityAccess}`,
-    ...["created", "completed", "cancelled"].map(
-      phase => Prisma.sql`
+  const sharedTypes = [
+    "LEAD_CREATED",
+    "LEAD_ACCEPTED",
+    "LEAD_SALES_STAGE_CHANGED",
+    "LEAD_RESPONSIBLE_CHANGED",
+    "LEAD_DETAILS_UPDATED",
+    "LEAD_REJECTED",
+    "LEAD_REPEAT_INQUIRY",
+    "LEAD_PAUSED",
+    "LEAD_RESUMED",
+  ];
+  const activityBranch = Prisma.sql`SELECT 'activity:'||a.id AS id,'activity' AS source,a.id::text AS "sourceId",'' AS phase,a."createdAt" AS "occurredAt",a."pinnedAt"
+      FROM "LeadActivity" a WHERE a."leadId"=${leadId} AND a.type IN (${Prisma.join(colleague ? sharedTypes : activityTypes)}) ${activityAccess}`;
+  const branches = colleague
+    ? [activityBranch]
+    : [
+        activityBranch,
+        ...["created", "completed", "cancelled"].map(
+          phase => Prisma.sql`
       SELECT 'task:'||t.id||${":" + phase},'task',t.id::text,${phase},${phase === "created" ? Prisma.sql`t."createdAt"` : phase === "completed" ? Prisma.sql`t."completedAt"` : Prisma.sql`t."cancelledAt"`},NULL::timestamp
       FROM "LeadTask" t WHERE t."leadId"=${leadId} ${taskAccess}
       AND ${
@@ -106,9 +126,9 @@ export async function salesTimeline(tx: Prisma.TransactionClient, actorId: numbe
             ? Prisma.sql`t."completedAt" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "LeadActivity" a WHERE a."leadId"=t."leadId" AND a.type='LEAD_TASK_UPDATED' AND a.metadata->>'taskId'=t.id::text AND a.metadata->'after'->>'completedAt'=to_char(t."completedAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))`
             : Prisma.sql`t."cancelledAt" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "LeadActivity" a WHERE a."leadId"=t."leadId" AND a.type='LEAD_TASK_DELETED' AND a.metadata->>'taskId'=t.id::text)`
       }`,
-    ),
-    ...["created", "completed", "cancelled"].map(
-      phase => Prisma.sql`
+        ),
+        ...["created", "completed", "cancelled"].map(
+          phase => Prisma.sql`
       SELECT 'callback:'||b.id||${":" + phase},'callback',b.id::text,${phase},${phase === "created" ? Prisma.sql`b."createdAt"` : phase === "completed" ? Prisma.sql`b."completedAt"` : Prisma.sql`b."cancelledAt"`},NULL::timestamp
       FROM "LeadCallback" b WHERE b."leadId"=${leadId}
       AND ${
@@ -118,9 +138,9 @@ export async function salesTimeline(tx: Prisma.TransactionClient, actorId: numbe
             ? Prisma.sql`b."completedAt" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "LeadActivity" a WHERE a."leadId"=b."leadId" AND a.type='CALLBACK_UPDATED' AND a.metadata->>'callbackId'=b.id::text AND a.metadata->>'status'='COMPLETED')`
             : Prisma.sql`b."cancelledAt" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "LeadActivity" a WHERE a."leadId"=b."leadId" AND a.type='CALLBACK_UPDATED' AND a.metadata->>'callbackId'=b.id::text AND a.metadata->>'status'='CANCELLED')`
       }`,
-    ),
-    ...["created", "completed"].map(
-      phase => Prisma.sql`
+        ),
+        ...["created", "completed"].map(
+          phase => Prisma.sql`
       SELECT 'consultation:'||c.id||${":" + phase},'consultation',c.id::text,${phase},${phase === "created" ? Prisma.sql`c."createdAt"` : Prisma.sql`c."completedAt"`},NULL::timestamp
       FROM "LeadExpertCall" c WHERE c."leadId"=${leadId} ${callAccess}
       AND ${
@@ -128,11 +148,11 @@ export async function salesTimeline(tx: Prisma.TransactionClient, actorId: numbe
           ? Prisma.sql`NOT EXISTS (SELECT 1 FROM "LeadActivity" a WHERE a."leadId"=c."leadId" AND a.type='EXPERT_CALL_REQUESTED' AND a.metadata->>'callId'=c.id::text)`
           : Prisma.sql`c."completedAt" IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "LeadActivity" a WHERE a."leadId"=c."leadId" AND a.type IN ('EXPERT_FOLLOW_UP','LEAD_CONSULTATION_OUTCOME') AND a.metadata->>'callId'=c.id::text)`
       }`,
-    ),
-    Prisma.sql`SELECT 'notification:'||n.id,'notification',n.id::text,'',n."sentAt",NULL::timestamp FROM "NotificationLog" n
+        ),
+        Prisma.sql`SELECT 'notification:'||n.id,'notification',n.id::text,'',n."sentAt",NULL::timestamp FROM "NotificationLog" n
       WHERE n."leadId"=${leadId} AND n."userId"=${actorId} AND n.status='SENT' AND n."sentAt" IS NOT NULL AND n.type IN (${Prisma.join(reminderTypes)})`,
-  ];
-  if (!expert)
+      ];
+  if (!expert && !colleague)
     branches.push(
       Prisma.sql`SELECT 'contact:'||c.id,'contact',c.id::text,'',c."occurredAt",NULL::timestamp FROM "LeadContactAttempt" c WHERE c."leadId"=${leadId} AND NOT EXISTS (SELECT 1 FROM "SalesPhoneCall" k WHERE k."contactAttemptId"=c.id)`,
     );
@@ -140,14 +160,14 @@ export async function salesTimeline(tx: Prisma.TransactionClient, actorId: numbe
     branches.push(
       Prisma.sql`SELECT 'wazzup:'||m."messageId",'wazzup',m."messageId"::text,'',m."occurredAt",NULL::timestamp FROM "WazzupInboundMessage" m WHERE m."phoneNumber" IN (${Prisma.join(phones)})`,
     );
-  if (!expert)
+  if (!expert && !colleague)
     branches.push(Prisma.sql`SELECT 'phone:'||k.id,'phone',k.id::text,'',k."startedAt",p."pinnedAt" FROM "SalesPhoneCall" k
     LEFT JOIN "LeadActivity" p ON p."leadId"=${leadId} AND p.type='PHONE_CALL_PIN' AND p.metadata->>'phoneCallId'=k.id::text
     WHERE k."startedAt" IS NOT NULL AND (k."leadId"=${leadId} ${phones.length ? Prisma.sql`OR (k."leadId" IS NULL AND k."phoneNumber" IN (${Prisma.join(phones)}))` : Prisma.empty})`);
   const rows = await tx.$queryRaw<EventRow[]>`
     WITH events AS (${Prisma.join(branches, " UNION ALL ")}),
     ordered AS (SELECT e.*,CASE WHEN "pinnedAt" IS NULL THEN 1 ELSE 0 END AS rank,coalesce("pinnedAt","occurredAt") AS "sortAt" FROM events e),
-    pins AS (SELECT md5(coalesce(string_agg(id||':'||"pinnedAt"::text,',' ORDER BY id),'') || coalesce((SELECT string_agg(k.id::text||':'||k."contactAttemptId"::text,',' ORDER BY k.id) FROM "SalesPhoneCall" k WHERE k."leadId"=${leadId} AND k."contactAttemptId" IS NOT NULL),'')) AS revision FROM events WHERE "pinnedAt" IS NOT NULL)
+    pins AS (SELECT md5(coalesce(string_agg(id||':'||"pinnedAt"::text,',' ORDER BY id),'') || ${colleague ? Prisma.sql`''` : Prisma.sql`coalesce((SELECT string_agg(k.id::text||':'||k."contactAttemptId"::text,',' ORDER BY k.id) FROM "SalesPhoneCall" k WHERE k."leadId"=${leadId} AND k."contactAttemptId" IS NOT NULL),'')`}) AS revision FROM events WHERE "pinnedAt" IS NOT NULL)
     SELECT page.*,pins.revision FROM pins LEFT JOIN LATERAL (
       SELECT * FROM ordered ${cursor ? Prisma.sql`WHERE rank>${cursor.rank} OR (rank=${cursor.rank} AND ("sortAt",id)<(${new Date(cursor.at)},${cursor.id}))` : Prisma.empty}
       ORDER BY rank,"sortAt" DESC,id DESC LIMIT ${limit + 1}
@@ -319,8 +339,9 @@ async function hydrate(tx: Prisma.TransactionClient, leadId: number, events: Eve
         for (const key of ["from", "to"]) if (m[key]) data[key] = pick(m[key], ["outcome", "status", "responseComment", "completedAt", "heldAt", "meetingStatus", "salesStage"]);
       } else {
         data = pick(m, systemFields[type] ?? []);
+        if (type === "LEAD_ACCEPTED" && !numericId(data.managerId) && a.actorUserId !== null) data.managerId = a.actorUserId;
         if (type === "LEAD_RESPONSIBLE_CHANGED" || type === "LEAD_ACCEPTED") {
-          if (numericId(m.managerId)) data.manager = user(numericId(m.managerId));
+          if (numericId(data.managerId)) data.manager = user(numericId(data.managerId));
           if (numericId(m.previousManagerId)) data.previousManager = user(numericId(m.previousManagerId));
         }
         if (type === "LEAD_DETAILS_UPDATED") {
@@ -341,6 +362,7 @@ async function hydrate(tx: Prisma.TransactionClient, leadId: number, events: Eve
             "city",
             "grade",
             "targetCountryIds",
+            "consultationDate",
             "branchCode",
             "inquiryType",
             "contactChannel",

@@ -45,7 +45,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
     queryRaw.mockResolvedValueOnce([{ ids: [8], total: 1 }]);
 
     await expect(repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 })).resolves.toEqual({
-      data: [{ id: 8, status: "NEW", salesStage: "UNPROCESSED", title: "Заявка №8", dealName: "Заявка №8", createdAt }],
+      data: [{ id: 8, status: "NEW", salesStage: "UNPROCESSED", title: "Сделка #8", dealName: "Сделка #8", createdAt }],
       total: 1,
     });
     expect(queryRaw).toHaveBeenCalledTimes(1);
@@ -69,8 +69,8 @@ describe("SalesLeadRepository visibility and acceptance", () => {
       data: [
         {
           ...original,
-          title: "Алматы",
-          dealName: "Заявка №8",
+          title: "Сделка #8",
+          dealName: "Сделка #8",
           source: original.originSource,
           city: "Алматы",
           grade: null,
@@ -96,13 +96,13 @@ describe("SalesLeadRepository visibility and acceptance", () => {
           assignedSalesManagerId: 17,
           displayName: "Нужно изменить имя",
           submissions: [],
-          title: "Заявка №8",
+          title: "Сделка #8",
           city: null,
           grade: null,
           targetCountryIds: [],
           targetCountry: null,
           source: null,
-          dealName: "Заявка №8",
+          dealName: "Сделка #8",
           nextAction: null,
           nextTask: null,
           taskProgress: { completed: 0, total: 0 },
@@ -129,7 +129,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
     expect(findCountries).toHaveBeenCalledWith(expect.objectContaining({ where: { id: { in: [5, 6] } } }));
   });
 
-  it("hydrates the selected page only for own leads and rows still in the unassigned queue", async () => {
+  it("hydrates the selected page for assigned leads and rows still in the unassigned queue", async () => {
     queryRaw.mockResolvedValueOnce([{ ids: [8, 10], total: 2 }]);
     await repository.list(17, { status: LeadStatus.NEW, page: 1, limit: 10 });
 
@@ -137,7 +137,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
       expect.objectContaining({
         where: expect.objectContaining({
           id: { in: [8, 10] },
-          OR: [{ assignedSalesManagerId: 17 }, expect.objectContaining({ assignedSalesManagerId: null, status: LeadStatus.NEW })],
+          OR: [{ assignedSalesManagerId: { not: null } }, expect.objectContaining({ assignedSalesManagerId: null, status: LeadStatus.NEW })],
         }),
       }),
     );
@@ -224,7 +224,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
     (prisma.$transaction as jest.Mock).mockImplementation(async operation => operation(tx));
 
     const created = await repository.createCallback(8, 17, scheduledFor);
-    expect(created.lead.dealName).toBe("Заявка №8");
+    expect(created.lead.dealName).toBe("Сделка #8");
     await repository.updateCallback(4, 8, 17, { scheduledFor: new Date(scheduledFor.getTime() + 60_000) });
 
     expect(tx.notificationLog.create).toHaveBeenCalledTimes(2);

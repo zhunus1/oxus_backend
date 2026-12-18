@@ -79,7 +79,7 @@ export class SalesLeadService {
     this.realtime.emitLeadUpdated(managerId, { id: leadId });
   }
 
-  /** Adds pagination metadata to the manager-scoped lead list. */
+  /** Adds pagination metadata to the visible deal list. */
   async list(managerId: number, query: SalesLeadQueryDto) {
     const { data, total } = await this.repo.list(managerId, query);
     return {
@@ -100,7 +100,7 @@ export class SalesLeadService {
 
   /** Returns a visible lead card or hides inaccessible leads behind a not-found response. */
   async detail(managerId: number, leadId: number) {
-    const lead = (await this.repo.findOwnedDetail(leadId, managerId)) ?? (await this.repo.findUnassignedPreview(leadId));
+    const lead = (await this.repo.findVisibleDetail(leadId, managerId)) ?? (await this.repo.findUnassignedPreview(leadId));
     if (!lead) throw new NotFoundException("Lead not found");
     return lead;
   }
@@ -174,12 +174,10 @@ export class SalesLeadService {
     return { lead: result.lead, callback: result.callback };
   }
 
-  /** Requires a rejection reason and notifies participants after closing the lead. */
-  async reject(managerId: number, leadId: number, reason: string, closeReasonCode?: "NO_ANSWER") {
+  /** Notifies participants after closing the lead. */
+  async reject(managerId: number, leadId: number, reason?: string, closeReasonCode?: "NO_ANSWER") {
     await this.requireOwned(managerId, leadId);
-    const normalizedReason = reason.trim();
-    if (!normalizedReason) throw new BadRequestException("reason must not be empty");
-    const result = await this.repo.reject(leadId, managerId, normalizedReason, closeReasonCode);
+    const result = await this.repo.reject(leadId, managerId, reason?.trim(), closeReasonCode);
     for (const call of result.cancelledExpertCalls) {
       this.realtime.emitExpertCallRemoved(call.expertUserId, call.id);
     }

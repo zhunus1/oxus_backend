@@ -1216,6 +1216,16 @@ model WazzupInboundMessage {
   @@index([occurredAt, messageId])
 }
 
+model SalesLeadNumberReservation {
+  id             Int      @id
+  managerId      Int
+  requestId      String   @db.Uuid
+  consumedLeadId Int?
+  createdAt      DateTime @default(now())
+
+  @@unique([managerId, requestId])
+}
+
 model Lead {
   phoneCalls SalesPhoneCall[]
   dealName           String?
@@ -1236,6 +1246,8 @@ model Lead {
   status          LeadStatus @default(NEW)
   statusChangedAt DateTime   @default(now())
   salesStage      SalesStage?
+  consultationDate DateTime?
+  legacyPrepaymentMarker Boolean @default(false)
 
   studentId               Int?
   student                 User?               @relation("SalesLeadStudent", fields: [studentId], references: [id], onDelete: SetNull)

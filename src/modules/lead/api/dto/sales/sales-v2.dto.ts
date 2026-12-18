@@ -76,6 +76,12 @@ export class CalculatorAnswersDto {
 /** Accepts all three frontend metrics together; omission retains the legacy server calculation. */
 export class SaveCalculatorAnswersDto extends IntersectionType(CalculatorAnswersDto, FrontendLeadMetricsDto) {}
 
+export class ReserveSalesLeadNumberDto {
+  @ApiProperty({ format: "uuid" })
+  @IsUUID("4")
+  requestId: string;
+}
+
 class InitialSalesActionDto {
   @ApiProperty()
   @Transform(({ value }) => (typeof value === "string" ? value.trim() : value))
@@ -109,10 +115,22 @@ export class CreateManualLeadV2Dto extends IntersectionType(
   @IsIn(["ru", "kk"])
   locale?: "ru" | "kk";
 
-  @ApiPropertyOptional({ enum: [SalesStage.UNPROCESSED, SalesStage.ASSIGNED, SalesStage.SCHOOL_BASE, SalesStage.IN_PROGRESS], default: SalesStage.UNPROCESSED })
+  @ApiPropertyOptional({ enum: SalesStage, default: SalesStage.UNPROCESSED })
   @IsOptional()
   @IsEnum(SalesStage)
   salesStage?: SalesStage;
+
+  @ApiPropertyOptional({ type: Number, nullable: true, description: "Number reserved for this authenticated manager before opening the manual form" })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(2_147_483_647)
+  reservedLeadId?: number | null;
+
+  @ApiPropertyOptional({ format: "date-time" })
+  @IsOptional()
+  @ConsultationDate()
+  consultationDate?: string;
 
   @ApiPropertyOptional({ description: "ID of an existing student account" })
   @IsOptional()

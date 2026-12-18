@@ -317,8 +317,9 @@ export const salesDealResponse: SchemaObject = {
     id: integer,
     status: str,
     salesStage: { type: "string", enum: Object.values(SalesStage), nullable: true },
-    title: { ...str, description: "Automatic: student name — city — country. Uses available parts." },
-    dealName: { ...str, description: "User name or Заявка №ID. Independent of title." },
+    consultationDate: nullable(date),
+    title: { ...str, description: "Automatic: student name — city — country. Missing any part gives Сделка #ID." },
+    dealName: { ...str, description: "Display this name in the deal form and list. A manual name takes precedence over the automatic title." },
     firstName: nullable(str),
     lastName: nullable(str),
     displayName: nullable(str),
@@ -356,7 +357,16 @@ export const salesDealResponse: SchemaObject = {
   }),
   additionalProperties: true,
 };
+export const salesStageConflictResponse: SchemaObject = {
+  oneOf: [
+    object({ code: { type: "string", enum: ["LEAD_STAGE_FIELDS_REQUIRED"] }, message: str, targetStage: { type: "string", enum: Object.values(SalesStage) }, fields: array(str) }),
+    object({ code: { type: "string", enum: ["NO_ANSWER_CYCLE_INCOMPLETE"] }, message: str }),
+    object({ statusCode: { type: "integer", enum: [409] }, error: str, message: str }),
+  ],
+};
+
 export const salesVisibleDealResponse: SchemaObject = { oneOf: [salesDealResponse, salesQueueResponse] };
+export const responsibleManagersResponse = object({ data: array(object({ id: integer, firstname: str, lastname: str })), meta: object(page) });
 export const salesDealListResponse = object({ data: array(salesVisibleDealResponse), meta: object(page) });
 export const salesCreateDealResponse: SchemaObject = {
   oneOf: [

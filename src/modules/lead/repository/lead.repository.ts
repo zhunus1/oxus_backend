@@ -24,7 +24,7 @@ export class LeadRepository extends BaseRepository {
       select: { role: { select: { code: true } } },
     });
     if (!actor) throw new ForbiddenException("Legacy inquiry access denied");
-    if (actor.role.code === SALES_MANAGER_ROLE) return { assignedSalesManagerId: actorId };
+    if (actor.role.code === SALES_MANAGER_ROLE) return { assignedSalesManagerId: edit ? actorId : { not: null } };
     if (actor.role.code === "EXPERT") return { assignedExpertUserId: actorId };
     return {};
   }

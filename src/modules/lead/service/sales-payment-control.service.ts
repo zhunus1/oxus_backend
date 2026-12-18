@@ -48,12 +48,12 @@ export class SalesPaymentControlService implements OnModuleInit {
           )
           OR (l."deletedAt" IS NULL AND l."assignedSalesManagerId" IS NOT NULL
             AND l.status <> 'REJECTED' AND l."salesStage" IS DISTINCT FROM 'CLOSED_LOST' AND (
-              (c.id IS NULL AND (l.status = 'CONVERTED' OR (l."salesStage" = 'PREPAYMENT_RECEIVED' AND NOT EXISTS (
+              (c.id IS NULL AND (l.status = 'CONVERTED' OR (l."legacyPrepaymentMarker" AND NOT EXISTS (
                 SELECT 1 FROM "LeadPaymentReceipt" r WHERE r."leadId" = l.id AND r."confirmedAt" <= ${now} AND r."paidAt" <= ${now}
               ))))
               OR (c.id IS NOT NULL AND (
                 (c.status <> 'PAID' AND (c."paidAt" IS NOT NULL OR c."supportStartedAt" IS NOT NULL OR c."manualConfirmedAt" IS NOT NULL
-                  OR l."salesStage" = 'PREPAYMENT_RECEIVED' OR l.status = 'CONVERTED'
+                  OR l."legacyPrepaymentMarker" OR l.status = 'CONVERTED'
                   OR EXISTS (SELECT 1 FROM "ContractInstallment" i WHERE i."contractId" = c.id AND i."paidAt" IS NOT NULL)
                   OR EXISTS (SELECT 1 FROM "LeadPaymentReceipt" r WHERE r."leadId" = l.id AND r."confirmedAt" <= ${now})))
                 OR (c.status = 'PAID' AND c.price::numeric >

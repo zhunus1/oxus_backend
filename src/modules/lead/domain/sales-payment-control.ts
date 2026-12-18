@@ -7,7 +7,7 @@ export const PAYMENT_HISTORY_UNVERIFIED = "PAYMENT_HISTORY_UNVERIFIED";
 export const PAYMENT_SCHEDULE_UNVERIFIED = "PAYMENT_SCHEDULE_UNVERIFIED";
 export const paymentReviewReasons = [PAYMENT_HISTORY_UNVERIFIED, PAYMENT_SCHEDULE_UNVERIFIED];
 
-type FinancialLead = Pick<Lead, "id" | "status" | "salesStage"> & {
+type FinancialLead = Pick<Lead, "id" | "status" | "salesStage" | "legacyPrepaymentMarker"> & {
   contract: Pick<Contract, "id" | "price" | "currency" | "status" | "paidAt" | "manualConfirmedAt" | "supportStartedAt"> | null;
 };
 type ScheduleRow = Pick<ContractInstallment, "id" | "number" | "amount" | "dueDate" | "paidAt" | "confirmedAt" | "confirmedByUserId">;
@@ -46,7 +46,7 @@ export async function financialControl(tx: Prisma.TransactionClient, lead: Finan
   const zero = new Prisma.Decimal(0);
   const contract = lead.contract;
   const terms = contract ?? (await findAgreedContractOffer(tx, lead));
-  const paidMarker = lead.status === "CONVERTED" || lead.salesStage === "PREPAYMENT_RECEIVED" || !!contract?.supportStartedAt || !!contract?.manualConfirmedAt;
+  const paidMarker = lead.status === "CONVERTED" || lead.legacyPrepaymentMarker || !!contract?.supportStartedAt || !!contract?.manualConfirmedAt;
   if (!terms) return { financial: null, issue: paidMarker ? PAYMENT_HISTORY_UNVERIFIED : null };
   const currency = terms.currency;
   const price = new Prisma.Decimal("price" in terms ? terms.price : terms.amount);

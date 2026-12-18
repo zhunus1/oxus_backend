@@ -28,9 +28,9 @@ const { ExistsValidator } = built("./dist/src/common/validators/exists.validator
 const { LeadExpertCallService } = built("./dist/src/modules/lead/service/lead-expert-call.service.js");
 const { WorkCalendarController, OwnWorkCalendarController } = built("./dist/src/modules/lead/api/work-calendar.controller.js");
 const { WorkCalendarService } = built("./dist/src/modules/lead/service/work-calendar.service.js");
-const assignFirstContactTask: typeof import("../src/modules/lead/domain/first-contact-task").assignFirstContactTask = built(
+const firstContactDueAt: typeof import("../src/modules/lead/domain/first-contact-task").firstContactDueAt = built(
   "./dist/src/modules/lead/domain/first-contact-task.js",
-).assignFirstContactTask;
+).firstContactDueAt;
 const databaseUrl = new URL(process.env.DATABASE_URL ?? "");
 assert(["localhost", "127.0.0.1"].includes(databaseUrl.hostname) && databaseUrl.pathname.endsWith("_test"), "Use a disposable local *_test PostgreSQL database");
 const prisma: PrismaServiceType = new PrismaService();
@@ -141,15 +141,16 @@ test("HTTP: a floating day off, shifted break and a company holiday affect only 
   await put(`${path}/week`, week).expect(200);
   const time = new Date("2026-12-04T13:50:00Z");
   const firstTask = async () => {
-    const lead = await prisma.lead.create({ data: { assignedSalesManagerId: manager.id } });
-    return prisma.$transaction(tx => assignFirstContactTask(tx, lead.id, manager.id, time));
+    return prisma.$transaction(tx => firstContactDueAt(tx, manager.id, time));
   };
   const original = await firstTask();
-  assert.equal(original.dueAt.toISOString(), "2026-12-06T05:20:00.000Z");
+  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: manager.id } });
+  const existingTask = await prisma.leadTask.create({ data: { leadId: lead.id, assigneeId: manager.id, title: "Manual action", dueAt: original } });
+  assert.equal(original.toISOString(), "2026-12-06T05:20:00.000Z");
   const holiday = "/sales/calendar/company/dates/2026-12-06";
   await put(holiday, { isWorking: false, reason: "Согласованный праздничный выходной" }).expect(200);
   const next = await firstTask();
-  assert.equal(next.dueAt.toISOString(), "2026-12-07T05:05:00.000Z");
+  assert.equal(next.toISOString(), "2026-12-07T05:05:00.000Z");
   const calendar = (await request(app.getHttpServer()).get("/sales/calendar/me").query({ from: "2026-12-05", to: "2026-12-07" }).set("Authorization", auth(manager.id)).expect(200))
     .body;
   assert.equal(calendar.timezone, "Asia/Almaty");
@@ -159,12 +160,12 @@ test("HTTP: a floating day off, shifted break and a company holiday affect only 
   );
   assert.deepEqual(
     calendar.conflicts.tasks.map((task: { id: number }) => task.id),
-    [original.id],
+    [existingTask.id],
   );
   await put(`${path}/dates/2026-12-06`, { isWorking: true, startMinute: 600, endMinute: 960, breakStartMinute: 610, breakEndMinute: 630, reason: "Дежурство" }).expect(200);
   const duty = await firstTask();
-  assert.equal(duty.dueAt.toISOString(), "2026-12-06T05:40:00.000Z");
-  assert.equal((await prisma.leadTask.findUniqueOrThrow({ where: { id: original.id } })).dueAt.toISOString(), original.dueAt.toISOString());
+  assert.equal(duty.toISOString(), "2026-12-06T05:40:00.000Z");
+  assert.equal((await prisma.leadTask.findUniqueOrThrow({ where: { id: existingTask.id } })).dueAt.toISOString(), original.toISOString());
   await put(holiday, { active: false, reason: "Завершение проверки" }).expect(200);
 });
 before(async () => {

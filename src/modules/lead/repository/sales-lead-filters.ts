@@ -30,14 +30,14 @@ export function questionnaireCity() {
 export const cityAnswerJoin = () => Prisma.sql`CROSS JOIN LATERAL (SELECT ${snapshotAnswer(CITY_ANSWER_JSON_PATH)} AS city) AS answers`;
 
 /** City buckets and list pages must use the same filter and visibility rules. */
-export function matchingSalesLeads(managerId: number, query: SalesLeadFiltersDto, cities = false, readAll = false) {
+export function matchingSalesLeads(query: SalesLeadFiltersDto, cities = false, readAll = false) {
   const withCity = cities || !!query.city;
   const conditions = [Prisma.sql`lead."deletedAt" IS NULL`];
-  const owned = readAll ? Prisma.sql`true` : Prisma.sql`lead."assignedSalesManagerId" = ${managerId}`;
+  const fullCard = readAll ? Prisma.sql`true` : Prisma.sql`lead."assignedSalesManagerId" IS NOT NULL`;
   if (withCity || query.branchCode || query.contactChannel || (query.status && query.status !== "NEW")) {
-    conditions.push(owned);
+    conditions.push(fullCard);
   } else {
-    conditions.push(Prisma.sql`(${owned} OR (
+    conditions.push(Prisma.sql`(${fullCard} OR (
       lead."assignedSalesManagerId" IS NULL AND lead.status = 'NEW'
       AND lead."inquiryType" IS DISTINCT FROM 'SCHOOL_BASE' AND lead."salesStage" IS DISTINCT FROM 'SCHOOL_BASE'
     ))`);
@@ -50,7 +50,7 @@ export function matchingSalesLeads(managerId: number, query: SalesLeadFiltersDto
         : Prisma.sql`(lead."assignedSalesManagerId" IS NULL OR lead."salesStage" = 'UNPROCESSED')`,
     );
   } else if (query.salesStage) {
-    conditions.push(owned, Prisma.sql`lead."salesStage" = ${query.salesStage}::"SalesStage"`);
+    conditions.push(fullCard, Prisma.sql`lead."salesStage" = ${query.salesStage}::"SalesStage"`);
   }
   if (query.branchCode) conditions.push(Prisma.sql`lead."branchCode" = ${query.branchCode}`);
   if (query.source) conditions.push(Prisma.sql`COALESCE(lead."sourceId", lead."originSourceId") = (SELECT id FROM public."LeadSource" WHERE code = ${query.source})`);
@@ -60,7 +60,7 @@ export function matchingSalesLeads(managerId: number, query: SalesLeadFiltersDto
     const numericId = /^\d+$/.test(search) ? Number(search) : NaN;
     const id = Number.isSafeInteger(numericId) && numericId > 0 && numericId <= 2_147_483_647 ? numericId : null;
     const digits = search.replace(/\D/g, "");
-    conditions.push(Prisma.sql`((${owned} AND (
+    conditions.push(Prisma.sql`((${fullCard} AND (
       strpos(lower(lead."displayName" COLLATE "und-x-icu"), lower(${search}::text COLLATE "und-x-icu")) > 0 OR
       strpos(lower(lead."studentName" COLLATE "und-x-icu"), lower(${search}::text COLLATE "und-x-icu")) > 0 OR
       strpos(lower(lead.email COLLATE "und-x-icu"), lower(${search}::text COLLATE "und-x-icu")) > 0 OR

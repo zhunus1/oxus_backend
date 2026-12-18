@@ -1,7 +1,7 @@
 import { SalesTimelineQueryDto } from "./dto/sales/sales-timeline.dto";
 import { salesTimelineResponse } from "./dto/sales/sales-timeline.response";
 import { WazzupMessageDto } from "src/modules/wazzup/wazzup-message.dto";
-import { salesDealListResponse, salesDealResponse, salesTaskResponse, salesVisibleDealResponse } from "src/common/openapi/flow-responses";
+import { salesDealListResponse, salesDealResponse, salesStageConflictResponse, salesTaskResponse, salesVisibleDealResponse } from "src/common/openapi/flow-responses";
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, ParseIntPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
 import { ApiBearerAuth, ApiExtraModels, ApiCreatedResponse, ApiConflictResponse, ApiNotFoundResponse, ApiOkResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import { LeadContactChannel } from "generated/prisma/enums";
@@ -43,7 +43,7 @@ export class SalesLeadController {
   @ApiOperation({
     summary: "List deals visible to the current manager or commercial director",
     description:
-      "Filter by salesStage for a Kanban column and by city, branchCode or contactChannel for owned deals. Owned leads include profile fields, assignedSalesManager.avatarUrl (nullable), the earliest open task and task progress. Managers receive unassigned previews with only id, status, salesStage, title, dealName and createdAt. Sales and company directors with SALES_REPORTS_READ receive full deal data across owners.",
+      "Filter by salesStage for a Kanban column and by city, branchCode or contactChannel for assigned deals. Assigned leads include profile fields, assignedSalesManager.avatarUrl (nullable), the earliest open task and task progress. Managers receive unassigned previews with only id, status, salesStage, title, dealName and createdAt. Sales and company directors with SALES_REPORTS_READ receive full deal data across owners.",
   })
   @ApiOkResponse({ schema: salesDealListResponse })
   list(@Req() req: UserRequest, @Query() query: SalesLeadQueryDto) {
@@ -59,7 +59,7 @@ export class SalesLeadController {
 
   @Get("leads/cities")
   @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
-  @ApiOperation({ summary: "Count owned leads by student city using the list filters, before pagination" })
+  @ApiOperation({ summary: "Count assigned leads by student city using the list filters, before pagination" })
   cities(@Req() req: UserRequest, @Query() query: SalesLeadFiltersDto) {
     return this.service.cities(req.user.id, query);
   }
@@ -107,7 +107,7 @@ export class SalesLeadController {
   @Get("leads/:id")
   @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE)
   @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS)
-  @ApiOperation({ summary: "Read a visible deal; commercial directors with report permission may read across owners" })
+  @ApiOperation({ summary: "Read an assigned deal or a shared queue preview. Authorized directors can read full queue cards." })
   @ApiOkResponse({ schema: salesVisibleDealResponse })
   detail(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {
     return this.service.detail(req.user.id, id);
@@ -124,10 +124,12 @@ export class SalesLeadController {
   @Patch("leads/:id/stage")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
   @ApiOperation({
-    summary: "Move an owned deal to a validated commercial stage",
-    description: "Returns the current card when the target stage is already set. A stale expectedStage or unmet condition returns HTTP 409.",
+    summary: "Move an owned deal directly to a commercial stage",
+    description:
+      "Save the required card fields first. For CONSULTATION_SCHEDULED pass consultationDate if not already recorded. CLOSED_LOST cancels open work and accepts incomplete cards. A manually selected stage does not record a booking, offer or payment.",
   })
-  @ApiConflictResponse({ description: "The previous stage no longer matches, or the target stage requirements are not met." })
+  @ApiOkResponse({ schema: salesDealResponse })
+  @ApiConflictResponse({ description: "Missing stage fields, incomplete explicit NO_ANSWER cycle, or stale/concurrent change.", schema: salesStageConflictResponse })
   @ApiNotFoundResponse({ description: "No active deal owned by the current manager has this ID." })
   changeStage(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Body() dto: ChangeSalesStageDto) {
     return this.service.changeStage(req.user.id, id, dto);
@@ -167,7 +169,7 @@ export class SalesLeadController {
   @Delete("leads/:id/tasks/:taskId")
   @Permissions(LEAD_PERMISSION.MANAGE_OWN)
   @HttpCode(HttpStatus.NO_CONTENT)
-  @ApiOperation({ summary: "Remove a manual task from the deal; retain its history and request identity" })
+  @ApiOperation({ summary: "Remove a manual or first-contact task from the deal; retain its history and request identity" })
   removeTask(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Param("taskId", ParseIntPipe) taskId: number) {
     return this.service.removeTask(req.user.id, id, taskId);
   }
@@ -175,7 +177,7 @@ export class SalesLeadController {
   @Post("leads/:id/accept")
   @Permissions(LEAD_PERMISSION.ACCEPT)
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: "Claim a lead, move it to ASSIGNED and create its first contact task" })
+  @ApiOperation({ summary: "Claim a pooled lead and move it to ASSIGNED" })
   accept(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {
     return this.service.accept(req.user.id, id);
   }
@@ -223,7 +225,7 @@ export class SalesLeadController {
   @ApiOperation({
     summary: "Read the unified deal timeline",
     description:
-      "Pinned LeadActivity first, then actual event time descending with a unique ID tie-breaker. Pass nextCursor to load older events without repeats. Newer events appear after refresh; delayed events below the cursor can appear on later pages. A 409 after a pin/contact scope change requires a fresh first page. Wazzup and other protected sources retain their own access rules; unavailable sources are omitted. Only delivered reminders for the current user are shown. No events are persisted by this read.",
+      "Colleagues see general deal lifecycle events only. Pinned LeadActivity first, then actual event time descending with a unique ID tie-breaker. Pass nextCursor to load older events without repeats. Newer events appear after refresh; delayed events below the cursor can appear on later pages. A 409 after a pin/contact scope change requires a fresh first page. Wazzup and other protected sources retain their own access rules; unavailable sources are omitted. Only delivered reminders for the current user are shown. No events are persisted by this read.",
   })
   @ApiExtraModels(WazzupMessageDto)
   @ApiConflictResponse({ description: "Pins or contact history access scope changed; reload without cursor" })

@@ -154,6 +154,7 @@ describe("LeadExpertCallService", () => {
     it("rechecks qualification when saving a previously valid invitation", async () => {
       const tx = {
         lead: { findFirst: jest.fn().mockResolvedValue({ ...qualifiedLead, decisionParticipants: null }) },
+        leadPaymentReceipt: { findFirst: jest.fn().mockResolvedValue(null) },
         leadMeetingInvitation: { findFirst: jest.fn().mockResolvedValue({ id: "invitation-1" }) },
         $queryRaw: jest.fn(),
         user: { findFirst: prisma.user.findFirst },
@@ -229,6 +230,7 @@ describe("LeadExpertCallService", () => {
         findFirst: leadCallFindFirst,
         create: jest.fn().mockResolvedValue(createdCall),
       },
+      leadPaymentReceipt: { findFirst: jest.fn().mockResolvedValue(null) },
       leadCallback: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
       leadTask: { createMany: jest.fn().mockResolvedValue({ count: 3 }), updateMany: jest.fn() },
       notificationLog: {

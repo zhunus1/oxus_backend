@@ -88,12 +88,62 @@ after(async () => {
 test("quick create needs only a contact and generates a separate default deal name", async () => {
   const response = (await create(quick()).expect(201)).body;
   const detail = await card(response.lead.id);
-  assert.equal(response.lead.dealName, `Заявка №${detail.id}`);
+  assert.equal(response.lead.dealName, `Сделка #${detail.id}`);
   assert.equal(detail.dealName, response.lead.dealName);
-  assert.equal(detail.title, `Заявка №${detail.id}`);
+  assert.equal(detail.title, `Сделка #${detail.id}`);
   assert.equal(detail.targetCountry, null);
   assert.equal(detail.role, null);
   assert.equal(detail.submissions.length, 1);
+});
+
+test("the deal name follows the saved ID until all three title fields exist, and an explicit name survives later edits", async () => {
+  const initial = (await create(quick({ role: "parent", firstName: "Айгуль", city: "Алматы", targetCountryIds: [germany] })).expect(201)).body.lead;
+  const id = initial.id;
+  const fallback = `Сделка #${id}`;
+  assert.equal(initial.dealName, fallback);
+  assert.equal((await patch(id, { studentName: "Алия" }).expect(200)).body.dealName, "Алия — Алматы — Германия");
+  assert.equal((await patch(id, { city: null }).expect(200)).body.dealName, fallback);
+  assert.equal((await patch(id, { dealName: "Семья Алиевой" }).expect(200)).body.dealName, "Семья Алиевой");
+  assert.equal((await patch(id, { city: "Астана" }).expect(200)).body.dealName, "Семья Алиевой");
+  assert.equal((await patch(id, { dealName: null }).expect(200)).body.dealName, "Алия — Астана — Германия");
+  assert.equal((await patch(id, { targetCountryIds: [] }).expect(200)).body.dealName, fallback);
+  assert.equal((await card(id)).title, fallback);
+});
+
+test("a null reservation creates an ordinary deal and invalid numbers are rejected", async () => {
+  const { lead } = (await create(quick({ reservedLeadId: null })).expect(201)).body;
+  assert.equal(lead.dealName, `Сделка #${lead.id}`);
+  for (const reservedLeadId of [0, -1, "2"]) await create(quick({ reservedLeadId })).expect(400);
+});
+
+test("reservations are unique across simultaneous forms, owner-bound and retry safe", async () => {
+  const requestId = randomUUID();
+  const reserve = (actor: number, id = randomUUID()) => http(actor, "post", "/sales/v2/leads/reserve-number").send({ requestId: id });
+  const [first, same, second] = await Promise.all([reserve(manager, requestId).expect(201), reserve(manager, requestId).expect(201), reserve(otherManager).expect(201)]);
+  assert.deepEqual(first.body, same.body);
+  assert.notEqual(first.body.id, second.body.id);
+  assert.equal(first.body.dealName, `Сделка #${first.body.id}`);
+  const incoming = await db.lead.create({ data: { phoneNumber: "+77000000001" } });
+  assert(![first.body.id, second.body.id].includes(incoming.id));
+  await http(otherManager, "post", "/sales/v2/leads")
+    .send(quick({ reservedLeadId: first.body.id }))
+    .expect(409);
+  await create({ reservedLeadId: first.body.id }).expect(400);
+  const input = quick({ salesStage: "UNPROCESSED", reservedLeadId: first.body.id, dealName: first.body.dealName });
+  const replies = await Promise.all([create(input).expect(201), create(input).expect(201)]);
+  assert.equal(replies.filter(reply => reply.body.created === true).length, 1);
+  for (const reply of replies) assert.equal(reply.body.lead.id, first.body.id);
+  const stored = await db.lead.findUniqueOrThrow({ where: { id: first.body.id }, include: { submissions: true } });
+  assert.equal(stored.assignedSalesManagerId, manager);
+  assert.equal(stored.dealName, null);
+  assert.equal(stored.submissions.length, 1);
+  const created = (
+    await http(otherManager, "post", "/sales/v2/leads")
+      .send(quick({ reservedLeadId: second.body.id, dealName: "Своё название" }))
+      .expect(201)
+  ).body;
+  assert.equal(created.lead.id, second.body.id);
+  assert.equal(created.lead.dealName, "Своё название");
 });
 
 test("full form round-trips through creation, card, table and Kanban with independent contact and pupil names", async () => {
@@ -269,7 +319,7 @@ test("source catalogue includes all design choices; inactive choices are rejecte
 
 test("Task 01 ownership and director read-only access apply to the new form fields", async () => {
   const id = (await create(quick({ studentName: "Алмат" })).expect(201)).body.lead.id;
-  await http(otherManager, "get", `/sales/leads/${id}`).expect(404);
+  await http(otherManager, "get", `/sales/leads/${id}`).expect(200);
   await http(otherManager, "patch", `/sales/leads/${id}`).send({ phone: "+77007654321" }).expect(404);
   await http(director, "get", `/sales/leads/${id}`).expect(200);
   await http(director, "patch", `/sales/leads/${id}`).send({ dealName: "Unauthorized" }).expect(403);

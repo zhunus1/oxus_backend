@@ -14,7 +14,14 @@ import { CalculatorQuestionnaireService } from "../service/calculator-questionna
 import { ManualLeadV2Service } from "../service/manual-lead-v2.service";
 import { LeadAvailabilityService } from "../service/lead-availability.service";
 import { LeadExpertCallService } from "../service/lead-expert-call.service";
-import { CalculatorAnswersDto, CreateManualLeadV2Dto, PreviewLeadMeetingDto, SaveCalculatorAnswersDto, SaveLeadMeetingDto } from "./dto/sales/sales-v2.dto";
+import {
+  CalculatorAnswersDto,
+  CreateManualLeadV2Dto,
+  PreviewLeadMeetingDto,
+  SaveCalculatorAnswersDto,
+  SaveLeadMeetingDto,
+  ReserveSalesLeadNumberDto,
+} from "./dto/sales/sales-v2.dto";
 
 /** Exposes Sales-only questionnaire and consultation workflows using existing lead permissions. */
 @ApiTags("Sales v2")
@@ -49,18 +56,25 @@ export class SalesV2Controller {
   calculate(@Body() dto: CalculatorAnswersDto) {
     return this.calculator.calculate(dto);
   }
-  /** Returns a queue preview or the created deal to its owner. */
+  @Post("leads/reserve-number")
+  @Permissions(LEAD_PERMISSION.CREATE)
+  @ApiOperation({ summary: "Reserve a unique deal number before opening the manual creation form" })
+  @ApiCreatedResponse({ schema: { type: "object", required: ["id", "dealName"], properties: { id: { type: "integer" }, dealName: { type: "string" } } } })
+  reserveNumber(@Req() req: UserRequest, @Body() dto: ReserveSalesLeadNumberDto) {
+    return this.manual.reserveNumber(req.user.id, dto.requestId);
+  }
+
+  /** Returns the created deal to its owner. */
   @Post("leads")
   @Permissions(LEAD_PERMISSION.CREATE)
   @ApiOperation({
     summary: "Create a manual lead",
     description:
-      "Provide phone or email. UNPROCESSED creates a shared queue entry; ASSIGNED assigns it to the caller. SCHOOL_BASE requires a school and student name or ID. IN_PROGRESS requires confirmed interest, a request, qualification and a next action with a future deadline. decisionParticipants may be added during creation or on the lead later. Repeated inquiries for an identified student, admission year and service are recorded on the existing sale. If providing frontend questionnaire results, send score, percent and universities together.",
+      "Provide phone or email. A manual deal is assigned to the caller on any initial stage. Working stages beyond ASSIGNED require the saved card fields; CONSULTATION_SCHEDULED also requires consultationDate. CLOSED_LOST permits incomplete data. Pass reservedLeadId to use a previously reserved number. decisionParticipants may be added during creation or on the lead later. Repeated inquiries for an identified student, admission year and service are recorded on the existing sale. If providing frontend questionnaire results, send score, percent and universities together.",
   })
   @ApiCreatedResponse({
     schema: salesCreateDealResponse,
-    description:
-      "Returns { created: true, lead } with a shared queue preview or the caller's deal. A repeat returns { created: false }, with the existing lead ID only for its owner.",
+    description: "Returns { created: true, lead } with the caller's deal. A repeat returns { created: false }, with the existing lead ID only for its owner.",
   })
   async create(@Req() req: UserRequest, @Body() dto: CreateManualLeadV2Dto) {
     const result = await this.manual.create(req.user.id, dto);

@@ -12,13 +12,12 @@ import {
   requireHeldConsultationForContract,
   unsignedContractLead,
 } from "../domain/sales-contract-preparation";
-import { salesLeadTitle } from "../domain/sales-lead-display";
+import { dealNameSelect, dealPageDisplay } from "../repository/sales-deal-display";
 import { activeCalls, completedCalls } from "../domain/sales-stage-transition";
 import { contractFilePublicSelect } from "../domain/lead-contract-file";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 
 const personSelect = { id: true, firstname: true, lastname: true } satisfies Prisma.UserSelect;
-const leadNameSelect = { id: true, studentName: true, role: true, displayName: true } satisfies Prisma.LeadSelect;
 
 @Injectable()
 export class SalesContractPreparationService {
@@ -52,13 +51,14 @@ export class SalesContractPreparationService {
         } satisfies Prisma.LeadWhereInput;
         const rows = await tx.lead.findMany({
           where,
-          select: { ...leadNameSelect, status: true, contractPreparer: { select: personSelect } },
+          select: { ...dealNameSelect, status: true, contractPreparer: { select: personSelect } },
           orderBy: { id: "desc" },
           skip,
           take: limit,
         });
         const total = await tx.lead.count({ where });
-        const data = rows.map(lead => ({ id: lead.id, title: salesLeadTitle(lead), status: lead.status, preparer: lead.contractPreparer }));
+        const display = await dealPageDisplay(tx, rows);
+        const data = rows.map(lead => ({ id: lead.id, title: display.get(lead.id)!.dealName, status: lead.status, preparer: lead.contractPreparer }));
         return { data, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
@@ -111,9 +111,10 @@ export class SalesContractPreparationService {
       async tx => {
         await requireContractPreparer(tx, actorId);
         const where = { contractPreparerId: actorId, ...unsignedContractLead };
-        const rows = await tx.lead.findMany({ where, select: { ...leadNameSelect, status: true }, orderBy: { id: "desc" }, skip, take: limit });
+        const rows = await tx.lead.findMany({ where, select: { ...dealNameSelect, status: true }, orderBy: { id: "desc" }, skip, take: limit });
         const total = await tx.lead.count({ where });
-        const data = rows.map(lead => ({ id: lead.id, title: salesLeadTitle(lead), status: lead.status }));
+        const display = await dealPageDisplay(tx, rows);
+        const data = rows.map(lead => ({ id: lead.id, title: display.get(lead.id)!.dealName, status: lead.status }));
         return { data, meta: { page, limit, total, totalPages: Math.ceil(total / limit) } };
       },
       { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
@@ -127,7 +128,10 @@ export class SalesContractPreparationService {
         const lead = await tx.lead.findFirst({
           where: { id: leadId, contractPreparerId: actorId, ...unsignedContractLead },
           select: {
-            ...leadNameSelect,
+            id: true,
+            studentName: true,
+            role: true,
+            displayName: true,
             status: true,
             salesStage: true,
             email: true,

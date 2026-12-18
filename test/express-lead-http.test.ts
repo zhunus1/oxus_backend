@@ -189,7 +189,7 @@ test("HTTP: profile and owned deals share an optional avatar managed by an admin
     const { data } = (await get("sales/leads").query({ search: lead.id }).expect(200)).body;
     assert.equal(data[0].assignedSalesManager.avatarUrl, avatarUrl);
     assert.equal((await detail(lead.id).expect(200)).body.assignedSalesManager.avatarUrl, avatarUrl);
-    assert.equal((await get("sales/leads", otherManagerId).query({ search: lead.id }).expect(200)).body.meta.total, 0);
+    assert.equal((await get("sales/leads", otherManagerId).query({ search: lead.id }).expect(200)).body.data[0].assignedSalesManager.avatarUrl, avatarUrl);
   } finally {
     await update(null).expect(200);
   }
@@ -285,7 +285,7 @@ test("HTTP: unavailable messaging can complete the cycle, but a real response en
   assert.equal((await contactApi(lead.id, "contact-attempts", "get").expect(200)).body.cycle.readyToClose, true);
   await record(lead.id, "CONTACTED", 2, 9, "PHONE").expect(201);
   assert.equal((await detail(lead.id).expect(200)).body.salesStage, "IN_PROGRESS");
-  await contactApi(lead.id, "reject").send({ reason: "Не удалось связаться" }).expect(409);
+  await contactApi(lead.id, "reject").send({ reason: "Не удалось связаться", closeReasonCode: "NO_ANSWER" }).expect(409);
   assert.equal((await contactApi(lead.id, "contact-attempts", "get").expect(200)).body.meta.total, 5);
   const late = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "CONSULTATION_COMPLETED", phoneNumber: "+77073334457" } });
   await record(late.id, "NO_ANSWER", 2, 8, "PHONE").expect(201);
@@ -776,7 +776,7 @@ test("HTTP: selected school rows are assigned once at agreed working times and o
   assert.equal(lead.phoneNumber, phone);
   assert.equal(lead.salesStage, "SCHOOL_BASE");
   assert.equal(lead.acceptedAt, assigned.body.rows[0].assignedAt);
-  await detail(leadA, otherManagerId).expect(404);
+  await detail(leadA, otherManagerId).expect(200);
   await detail(leadB).expect(404);
 
   const status = (await api("get", endpoint).expect(200)).body;
@@ -801,7 +801,7 @@ test("HTTP: selected school rows are assigned once at agreed working times and o
   assert.equal(moved.body.transferredTaskCount, 1);
   assert.equal(moved.body.managerId, otherManagerId);
   assert.equal((await detail(leadA, otherManagerId).expect(200)).body.salesStage, "SCHOOL_BASE");
-  await detail(leadA).expect(404);
+  await detail(leadA).expect(200);
   const transferredTask = await prisma.leadTask.findUniqueOrThrow({ where: { id: task.id } });
   assert.equal(transferredTask.assigneeId, otherManagerId);
   assert.deepEqual(transferredTask.dueAt, task.dueAt);
@@ -815,7 +815,7 @@ test("HTTP: selected school rows are assigned once at agreed working times and o
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: leadA } })).assignedSalesManagerId, otherManagerId);
 });
 
-test("HTTP: only the director may transfer open Sales work, keeping history and notifying the new owner once", async () => {
+test("HTTP: managers may transfer a colleague’s open Sales work, keeping history and notifying the new owner once", async () => {
   const createUser = (code: string) =>
     prisma.user.create({
       data: { firstname: "Sales", lastname: "Transfer", email: `${randomUUID()}@example.test`, password: "unused", role: { connect: { code } } },
@@ -863,15 +863,15 @@ test("HTTP: only the director may transfer open Sales work, keeping history and 
     ].map(data => prisma.notificationLog.create({ data })),
   );
   const transfer = { expectedManagerId: managerId, managerId: otherManagerId, requestId: randomUUID() };
-  await reassign(lead.id, transfer, managerId).expect(403);
+  await reassign(lead.id, transfer, expert.id).expect(403);
   await reassign(lead.id, { ...transfer, managerId: expert.id }, director.id).expect(400);
   await reassign(lead.id, { managerId: otherManagerId }, director.id).expect(400);
   await reassign(lead.id, { expectedManagerId: managerId, managerId: otherManagerId }, director.id).expect(400);
   await reassign(2_147_483_648, transfer, director.id).expect(400);
-  const [first, second] = await Promise.all([reassign(lead.id, transfer, director.id).expect(200), reassign(lead.id, transfer, director.id).expect(200)]);
+  const [first, second] = await Promise.all([reassign(lead.id, transfer, thirdManager.id).expect(200), reassign(lead.id, transfer, thirdManager.id).expect(200)]);
   assert.deepEqual([first.body.transferredTaskCount, second.body.transferredTaskCount].sort(), [0, 4]);
   await reassign(lead.id, { ...transfer, managerId: thirdManager.id, requestId: randomUUID() }, director.id).expect(409);
-  await reassign(lead.id, { ...transfer, managerId: thirdManager.id }, director.id).expect(409);
+  await reassign(lead.id, { ...transfer, managerId: thirdManager.id }, thirdManager.id).expect(409);
   const current = await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } });
   assert.equal(current.assignedSalesManagerId, otherManagerId);
   assert.equal(current.assignedExpertUserId, expert.id);
@@ -897,7 +897,7 @@ test("HTTP: only the director may transfer open Sales work, keeping history and 
   assert.deepEqual(await prisma.notificationLog.findUniqueOrThrow({ where: { id: reminders[3].id } }), { ...reminders[3], status: "CANCELLED" });
   const activity = await prisma.leadActivity.findMany({ where: { leadId: lead.id, type: "LEAD_RESPONSIBLE_CHANGED" } });
   assert.equal(activity.length, 1);
-  assert.equal(activity[0].actorUserId, director.id);
+  assert.equal(activity[0].actorUserId, thirdManager.id);
   assert.deepEqual(activity[0].metadata, {
     previousManagerId: managerId,
     managerId: otherManagerId,
@@ -916,6 +916,35 @@ test("HTTP: only the director may transfer open Sales work, keeping history and 
     [otherManagerId],
   );
   assert.equal((await prisma.wazzupAccess.findUniqueOrThrow({ where: { userId: managerId } })).revocationPending, true);
+});
+
+test("a manager can choose an eligible colleague or take a deal and edit it as its new owner", async () => {
+  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: otherManagerId, salesStage: "ASSIGNED" } });
+  const candidates = (await request(app.getHttpServer()).get("/api/v1/sales/responsible-managers").set("Authorization", authorization(managerId)).query({ limit: 100 }).expect(200))
+    .body.data;
+  for (const id of [managerId, otherManagerId]) assert(candidates.some((user: { id: number }) => user.id === id));
+  await edit(lead.id, { dealName: "Team deal" }).expect(404);
+  const change = { expectedManagerId: otherManagerId, managerId, requestId: randomUUID() };
+  assert.equal((await reassign(lead.id, change, managerId).expect(200)).body.changed, true);
+  assert.equal((await reassign(lead.id, change, managerId).expect(200)).body.changed, false);
+  await edit(lead.id, { dealName: "Team deal" }).expect(200);
+  await edit(lead.id, { dealName: "Old owner" }, otherManagerId).expect(404);
+  assert.equal((await detail(lead.id, otherManagerId).expect(200)).body.assignedSalesManagerId, managerId);
+});
+
+test("revoking reassignment permission preserves team reads and blocks manager selection and transfers", async () => {
+  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: otherManagerId } });
+  const permission = { code: "SALES_LEADS_REASSIGN" };
+  const role = { code: "SALES_MANAGER" };
+  await prisma.role.update({ where: role, data: { permissions: { disconnect: permission } } });
+  try {
+    await detail(lead.id).expect(200);
+    await request(app.getHttpServer()).get("/api/v1/sales/responsible-managers").set("Authorization", authorization(managerId)).expect(403);
+    await reassign(lead.id, { expectedManagerId: otherManagerId, managerId, requestId: randomUUID() }, managerId).expect(403);
+    assert.equal((await detail(lead.id).expect(200)).body.assignedSalesManagerId, otherManagerId);
+  } finally {
+    await prisma.role.update({ where: role, data: { permissions: { connect: permission } } });
+  }
 });
 
 test("HTTP: competing reassignments preserve the paid contract, and a retry after a return cannot reapply the old change", async () => {
@@ -1055,7 +1084,7 @@ test("the Sales queue hides contact data until exactly one manager claims the le
   const email = `${randomUUID()}@example.test`;
   const lead = await prisma.lead.update({ where: { id: leadId }, data: { email } });
   const list = (search: string) => request(app.getHttpServer()).get(salesPath).query({ search }).set("Authorization", authorization(managerId));
-  const preview = { id: leadId, status: "NEW", salesStage: "UNPROCESSED", title: `Заявка №${leadId}`, dealName: `Заявка №${leadId}`, createdAt: lead.createdAt.toISOString() };
+  const preview = { id: leadId, status: "NEW", salesStage: "UNPROCESSED", title: `Сделка #${leadId}`, dealName: `Сделка #${leadId}`, createdAt: lead.createdAt.toISOString() };
   const byId = await list(String(leadId)).expect(200);
   assert.deepEqual(
     byId.body.data.find((row: { id: number }) => row.id === leadId),
@@ -1074,7 +1103,7 @@ test("the Sales queue hides contact data until exactly one manager claims the le
   const all = await request(app.getHttpServer()).get(salesPath).query({ limit: 100 }).set("Authorization", authorization(managerId)).expect(200);
   const ids = all.body.data.map((row: { id: number }) => row.id);
   assert(ids.includes(ownDeal.id));
-  assert(!ids.includes(otherDeal.id));
+  assert(ids.includes(otherDeal.id));
   assert(!ids.includes(unassignedDeal.id));
 
   const managers = [managerId, otherManagerId];
@@ -1082,20 +1111,22 @@ test("the Sales queue hides contact data until exactly one manager claims the le
   assert.deepEqual(outcomes.map(result => result.status).sort(), [200, 409]);
   const winner = outcomes.findIndex(result => result.status === 200);
   assert.equal(outcomes[winner].body.salesStage, "ASSIGNED");
-  assert.equal(outcomes[winner].body.tasks.length, 1);
+  assert.equal(outcomes[winner].body.tasks.length, 0);
   const owned = await detail(leadId, managers[winner]).expect(200);
   assert.equal(owned.body.phoneNumber, "+77710020130");
   assert.equal(owned.body.email, email);
   assert.deepEqual(owned.body.submissions[0].rawPayload, input);
   assert.deepEqual(owned.body.tasks, outcomes[winner].body.tasks);
-  await detail(leadId, managers[1 - winner]).expect(404);
+  await detail(leadId, managers[1 - winner]).expect(200, owned.body);
   assert.equal(await prisma.leadActivity.count({ where: { leadId, type: "LEAD_ACCEPTED" } }), 1);
   const tasks = await prisma.leadTask.findMany({ where: { leadId } });
-  assert.equal(tasks.length, 1);
-  assert.equal(tasks[0].assigneeId, managers[winner]);
+  assert.equal(tasks.length, 0);
+  const history = (await request(app.getHttpServer()).get(`${salesPath}/${leadId}/activities`).set("Authorization", authorization(managers[winner])).expect(200)).body.data;
+  assert.equal(history.find((event: { type: string }) => event.type === "LEAD_ACCEPTED").data.managerId, managers[winner]);
+  assert.deepEqual(history.find((event: { type: string }) => event.type === "LEAD_SALES_STAGE_CHANGED").data, { from: "UNPROCESSED", to: "ASSIGNED", reason: null });
 });
 
-test("claim creates the first contact task in the manager's next scheduled shift", async t => {
+test("claim records the first-contact deadline without creating a task", async t => {
   const lead = await prisma.lead.create({ data: { displayName: "Existing queue lead", phoneNumber: "+77710020131" } });
   await prisma.salesWorkdayOverride.createMany({
     data: [
@@ -1109,26 +1140,28 @@ test("claim creates the first contact task in the manager's next scheduled shift
     assert.equal(claimed.body.salesStage, "ASSIGNED");
     assert.equal(claimed.body.status, "NEW");
     assert.equal(claimed.body.acceptedAt, "2026-11-28T04:00:00.000Z");
-    assert.equal(claimed.body.tasks[0].dueAt, "2026-11-29T05:15:00.000Z");
+    assert.deepEqual(claimed.body.tasks, []);
+    const activity = await prisma.leadActivity.findFirstOrThrow({ where: { leadId: lead.id, type: "LEAD_ACCEPTED" } });
+    assert.equal((activity.metadata as { firstContactDueAt: string }).firstContactDueAt, "2026-11-29T05:15:00.000Z");
     await accept(lead.id).expect(409);
-    assert.equal(await prisma.leadTask.count({ where: { leadId: lead.id } }), 1);
+    assert.equal(await prisma.leadTask.count({ where: { leadId: lead.id } }), 0);
   } finally {
     t.mock.timers.reset();
     await prisma.salesWorkdayOverride.deleteMany({ where: { managerId } });
   }
 });
 
-test("failure to save the first task rolls back the claim and its activity", async () => {
+test("failure to record the assignment rolls back the claim", async () => {
   const lead = await prisma.lead.create({ data: { displayName: "Rollback fixture" } });
-  // Reject new task writes without changing rows from earlier tests in this isolated database.
-  await prisma.$executeRaw`ALTER TABLE "LeadTask" ADD CONSTRAINT "test_reject_first_contact" CHECK (false) NOT VALID`;
+  // Reject new activity writes without changing existing rows.
+  await prisma.$executeRaw`ALTER TABLE "LeadActivity" ADD CONSTRAINT "test_reject_first_contact" CHECK (false) NOT VALID`;
   try {
     await accept(lead.id).expect(500);
     assert.deepEqual(await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } }), lead);
     assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id } }), 0);
     assert.equal(await prisma.leadTask.count({ where: { leadId: lead.id } }), 0);
   } finally {
-    await prisma.$executeRaw`ALTER TABLE "LeadTask" DROP CONSTRAINT "test_reject_first_contact"`;
+    await prisma.$executeRaw`ALTER TABLE "LeadActivity" DROP CONSTRAINT "test_reject_first_contact"`;
   }
   await accept(lead.id).expect(200);
 });
@@ -1140,10 +1173,10 @@ test("Sales paginates a commercial stage using the same scope for rows and total
   const base = { displayName: prefix, originSourceId: source.id, assignedSalesManagerId: managerId, salesStage: "ASSIGNED" as const };
   const first = await prisma.lead.create({ data: { ...base, status: "RECALL" } });
   const second = await prisma.lead.create({ data: base });
+  const colleague = await prisma.lead.create({ data: { ...base, assignedSalesManagerId: otherManagerId } });
   await prisma.lead.createMany({
     data: [
       { ...base, salesStage: null },
-      { ...base, assignedSalesManagerId: otherManagerId },
       { ...base, deletedAt: new Date() },
       { ...base, originSourceId: otherSource.id },
     ],
@@ -1151,11 +1184,11 @@ test("Sales paginates a commercial stage using the same scope for rows and total
   const list = (query: object) => request(app.getHttpServer()).get(salesPath).query(query).set("Authorization", authorization(managerId));
   const params = { salesStage: "ASSIGNED", source: source.code, search: prefix, limit: 1 };
   const page = await list(params).expect(200);
-  assert.deepEqual(page.body.meta, { page: 1, limit: 1, total: 2, totalPages: 2 });
-  assert.equal(page.body.data[0].id, second.id);
+  assert.deepEqual(page.body.meta, { page: 1, limit: 1, total: 3, totalPages: 3 });
+  assert.equal(page.body.data[0].id, colleague.id);
   assert.equal(page.body.data[0].salesStage, "ASSIGNED");
   const otherPage = await list({ ...params, page: 2 }).expect(200);
-  assert.equal(otherPage.body.data[0].id, first.id);
+  assert.equal(otherPage.body.data[0].id, second.id);
   const withLeadStatus = await list({ ...params, status: "RECALL" }).expect(200);
   assert.equal(withLeadStatus.body.meta.total, 1);
   assert.equal(withLeadStatus.body.data[0].id, first.id);
@@ -1171,8 +1204,8 @@ test("Sales paginates a commercial stage using the same scope for rows and total
       id: queueLead.id,
       status: "NEW",
       salesStage: "UNPROCESSED",
-      title: `Заявка №${queueLead.id}`,
-      dealName: `Заявка №${queueLead.id}`,
+      title: `Сделка #${queueLead.id}`,
+      dealName: `Сделка #${queueLead.id}`,
       createdAt: queueLead.createdAt.toISOString(),
     },
   ]);
@@ -1301,16 +1334,19 @@ test("My tasks filters and paginates private tasks with their deals and protects
     .set("Authorization", authorization(managerId))
     .send({ requestId: randomUUID(), title: "Call", dueAt: "2036-12-01T00:00:00Z" })
     .expect(404);
-  const claimed = (await accept(queued.id).expect(200)).body;
-  const automatic = claimed.tasks.find((task: { automationKey: string }) => task.automationKey === "FIRST_CONTACT");
-  assert(automatic);
+  await accept(queued.id).expect(200);
+  const automatic = await prisma.leadTask.create({
+    data: { leadId: queued.id, assigneeId: managerId, title: "Первый контакт", dueAt: new Date("2036-12-01T00:00:00Z"), automationKey: "FIRST_CONTACT" },
+  });
   const autoPath = `${salesPath}/${queued.id}/tasks/${automatic.id}`;
   const token = authorization(managerId);
-  await request(app.getHttpServer()).delete(autoPath).set("Authorization", token).expect(409);
   await request(app.getHttpServer()).patch(autoPath).set("Authorization", token).send({ title: "Move", dueAt: "2036-12-01T00:00:00Z" }).expect(409);
   const done = (await request(app.getHttpServer()).patch(autoPath).set("Authorization", token).send({ completed: true }).expect(200)).body;
   assert(done.completedAt);
-  assert.equal(done.dueAt, automatic.dueAt);
+  assert.equal(done.dueAt, automatic.dueAt.toISOString());
+  await request(app.getHttpServer()).delete(autoPath).set("Authorization", authorization(otherManagerId)).expect(404);
+  await request(app.getHttpServer()).delete(autoPath).set("Authorization", token).expect(204);
+  assert((await prisma.leadTask.findUniqueOrThrow({ where: { id: automatic.id } })).cancelledAt);
 
   const lead = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "ASSIGNED", studentName: "Тест", cityOverride: "Шымкент" } });
   const foreign = await prisma.lead.create({ data: { assignedSalesManagerId: otherManagerId } });
@@ -1336,7 +1372,7 @@ test("My tasks filters and paginates private tasks with their deals and protects
   assert.deepEqual(page.meta, { page: 1, limit: 1, total: 2, totalPages: 2 });
   assert.equal(page.data[0].id, first.id);
   assert.equal(page.data[0].lead.id, lead.id);
-  assert.equal(page.data[0].lead.title, "Тест — Шымкент");
+  assert.equal(page.data[0].lead.title, `Сделка #${lead.id}`);
   assert.deepEqual(page.data[0].lead.taskProgress, { completed: 1, total: 4 });
   assert.equal((await get({ ...query, page: 2 }).expect(200)).body.data[0].id, second.id);
   assert.deepEqual(
@@ -1352,7 +1388,7 @@ test("My tasks filters and paginates private tasks with their deals and protects
   await request(app.getHttpServer()).get(salesTasksPath).expect(401);
 });
 
-test("Sales lists project city from latest questionnaires without exposing payloads or other managers' leads", async () => {
+test("Sales lists project city from latest questionnaires for deals across managers without exposing raw payloads", async () => {
   const prefix = `city-${randomUUID()}`;
   const source = await prisma.leadSource.findUniqueOrThrow({ where: { code: "office-manual" } });
   const snapshots = [
@@ -1388,7 +1424,8 @@ test("Sales lists project city from latest questionnaires without exposing paylo
   await prisma.leadSubmission.create({
     data: { leadId: noCityId, sourceId: source.id, rawPayload: { answers: [{ questionId: "city", optionIds: ["almaty"] }] }, receivedAt: new Date("2000-01-01") },
   });
-  await prisma.lead.create({ data: { displayName: `${prefix} hidden`, assignedSalesManagerId: otherManagerId, originSourceId: source.id } });
+  const colleague = await prisma.lead.create({ data: { displayName: `${prefix} colleague`, assignedSalesManagerId: otherManagerId, originSourceId: source.id } });
+  expected.set(colleague.id, null);
   const url = `/api/v1/sales/leads?status=NEW&search=${prefix}&limit=100`;
   await request(app.getHttpServer()).get(url).expect(401);
   const studentRole = await prisma.role.upsert({ where: { code: "STUDENT" }, create: { code: "STUDENT", name: "Student" }, update: {} });
@@ -1405,7 +1442,7 @@ test("Sales lists project city from latest questionnaires without exposing paylo
   assert.equal(response.body.data.length, expected.size);
   for (const lead of response.body.data) {
     assert.equal(lead.city, expected.get(lead.id));
-    if (lead.id === noSubmission.id) assert.deepEqual(lead.submissions, []);
+    if (lead.id === noSubmission.id || lead.id === colleague.id) assert.deepEqual(lead.submissions, []);
     else {
       assert.deepEqual(Object.keys(lead.submissions[0]).sort(), ["id", "metrics", "receivedAt"]);
       assert.deepEqual(lead.submissions[0].metrics, { score: 20 });
@@ -1432,6 +1469,7 @@ test("Sales can edit the owned deal, audit corrections and preserve its source q
   const updated = (await edit(leadId, changes).expect(200)).body;
   const country = await prisma.country.findUniqueOrThrow({ where: { id: countryIds[0] } });
   assert.equal(updated.title, `Алихан — Костанай — ${country.nameRu || country.nameEn || country.nameKk || country.isoCode}`);
+  assert.equal(updated.dealName, updated.title);
   assert.equal(updated.city, "Костанай");
   assert.equal(updated.branchCode, "almaty");
   assert.equal(updated.inquiryType, "SCHOOL_BASE");
@@ -1460,134 +1498,105 @@ test("Sales can edit the owned deal, audit corrections and preserve its source q
   assert.equal((await detail(leadId).expect(200)).body.city, cityEdits[0].data.changes.city.to);
 });
 
-test("Sales moves an owned deal into work with qualification and a next step and records the transition once", async () => {
-  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "ASSIGNED", acceptedAt: new Date("2025-01-01"), phoneNumber: "+77770010020" } });
+const completeStageFields = () => ({
+  studentName: "Ученик",
+  city: "Алматы",
+  targetCountryIds: [countryIds[0]],
+  studyAbroadPlan: "PREPARING",
+  firstName: "Имя",
+  lastName: "Фамилия",
+  phone: "+77770010020",
+  inquiryType: "INBOUND",
+  source: "phone-call",
+  originalSourceText: "Пришёл в офис",
+});
+
+test("Sales requires saved card fields, then allows direct moves to every column without fictitious business facts", async () => {
+  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "ASSIGNED" } });
   const queued = await prisma.lead.create({ data: { salesStage: "UNPROCESSED" } });
-  const move = { salesStage: "IN_PROGRESS", expectedStage: "ASSIGNED" };
-  await stage(lead.id, move, otherManagerId).expect(404);
+  await stage(lead.id, { salesStage: "IN_PROGRESS" }, otherManagerId).expect(404);
   await stage(queued.id, { salesStage: "ASSIGNED" }).expect(404);
   await stage(lead.id, { salesStage: "UNKNOWN" }).expect(400);
-  await stage(lead.id, { salesStage: "UNPROCESSED" }).expect(409);
-  await stage(lead.id, move).expect(409);
-  await edit(lead.id, { familyInterestConfirmed: true, inquiryRequest: "Подобрать варианты поступления", qualification: "NEEDS_CLARIFICATION" }).expect(200);
-  await stage(lead.id, move).expect(409);
-  const task = await prisma.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, title: "Уточнить бюджет", dueAt: new Date(Date.now() + 3600_000) } });
-  // Qualification and an open task cannot substitute for an actual dialogue.
-  await stage(lead.id, move).expect(409);
-  await prisma.leadContactAttempt.create({
-    data: { leadId: lead.id, actorUserId: managerId, requestId: randomUUID(), occurredAt: new Date(Date.now() - 60_000), channel: "WHATSAPP", outcome: "CONTACTED" },
-  });
-  const first = (await stage(lead.id, move).expect(200)).body;
-  assert.equal(first.salesStage, "IN_PROGRESS");
-  assert.equal(first.statusChangedAt, lead.statusChangedAt.toISOString());
-  assert.equal(first.acceptedAt, lead.acceptedAt!.toISOString());
-  assert.equal(first.nextTask.id, task.id);
-  await stage(lead.id, move).expect(200);
-  await stage(lead.id, { salesStage: "CLOSED_LOST", expectedStage: "ASSIGNED", reason: "Семья отказалась" }).expect(409);
-  const transitions = await prisma.leadActivity.findMany({ where: { leadId: lead.id, type: "LEAD_SALES_STAGE_CHANGED" } });
-  assert.equal(transitions.length, 1);
-  assert.equal(transitions[0].actorUserId, managerId);
-  assert.equal((transitions[0].metadata as { from: string; to: string }).from, "ASSIGNED");
-  assert.equal((transitions[0].metadata as { from: string; to: string }).to, "IN_PROGRESS");
-  assert.equal(await prisma.leadTask.count({ where: { leadId: lead.id } }), 1);
-
-  await prisma.lead.update({ where: { id: lead.id }, data: { salesStage: null } });
-  const legacy = await stage(lead.id, { salesStage: "IN_PROGRESS", expectedStage: null }).expect(200);
-  assert.equal(legacy.body.salesStage, "IN_PROGRESS");
-  assert.deepEqual(await prisma.leadActivity.findUnique({ where: { id: transitions[0].id } }), transitions[0]);
-});
-
-test("Sales uses a proven Kcell conversation for entry into work, never an initiation or a missed call", async () => {
-  const lead = await prisma.lead.create({
-    data: { assignedSalesManagerId: managerId, salesStage: "ASSIGNED", familyInterestConfirmed: true, inquiryRequest: "Выбрать программу", qualification: "QUALIFIED" },
-  });
-  await prisma.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, title: "Следующий контакт", dueAt: new Date(Date.now() + 3600_000) } });
-  const call = await prisma.salesPhoneCall.create({ data: { providerCallId: randomUUID(), leadId: lead.id, phoneNumber: "+77000000001", direction: "OUTBOUND" } });
-  await stage(lead.id, { salesStage: "IN_PROGRESS" }).expect(409);
-  await prisma.salesPhoneCall.update({ where: { id: call.id }, data: { result: "NO_ANSWER", startedAt: new Date(Date.now() - 60_000) } });
-  await stage(lead.id, { salesStage: "IN_PROGRESS" }).expect(409);
-  await prisma.salesPhoneCall.update({ where: { id: call.id }, data: { result: "SUCCESS", durationSeconds: 45 } });
-  await stage(lead.id, { salesStage: "IN_PROGRESS" }).expect(200);
+  const missing = (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(409)).body;
+  assert.equal(missing.code, "LEAD_STAGE_FIELDS_REQUIRED");
+  assert.equal(missing.targetStage, "CONSULTATION_SCHEDULED");
+  for (const field of ["studentName", "city", "targetCountryIds", "studyAbroadPlan", "firstName", "lastName", "phone", "originalSourceText", "consultationDate"])
+    assert(missing.fields.includes(field), field);
+  await edit(lead.id, completeStageFields()).expect(200);
+  const missingDate = (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(409)).body;
+  assert.deepEqual(missingDate.fields, ["consultationDate"]);
+  const date = new Date(Date.now() + 3600_000).toISOString();
+  const scheduled = (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED", consultationDate: date, expectedStage: "ASSIGNED" }).expect(200)).body;
+  assert.equal(scheduled.consultationDate, date);
+  assert.equal(scheduled.status, "NEW");
+  await stage(lead.id, { salesStage: "IN_PROGRESS", expectedStage: "ASSIGNED" }).expect(409);
+  for (const salesStage of ["PREPAYMENT_RECEIVED", "POTENTIAL_CLIENT", "CONSULTATION_COMPLETED", "NO_ANSWER", "SCHOOL_BASE", "IN_PROGRESS", "ASSIGNED", "UNPROCESSED"]) {
+    const moved = (await stage(lead.id, { salesStage }).expect(200)).body;
+    assert.equal(moved.salesStage, salesStage);
+    assert.equal(moved.status, "NEW");
+    assert.equal(moved.assignedSalesManagerId, managerId);
+  }
+  await stage(lead.id, { salesStage: "UNPROCESSED" }).expect(200);
+  assert.equal(await prisma.leadExpertCall.count({ where: { leadId: lead.id } }), 0);
   assert.equal(await prisma.leadContactAttempt.count({ where: { leadId: lead.id } }), 0);
+  assert.equal(await prisma.leadPaymentReceipt.count({ where: { leadId: lead.id } }), 0);
+  assert.equal(await prisma.leadTask.count({ where: { leadId: lead.id } }), 0);
+  const events = await prisma.leadActivity.findMany({ where: { leadId: lead.id, type: "LEAD_SALES_STAGE_CHANGED" } });
+  assert.equal(events.length, 9);
 });
 
-test("Sales requires a recorded missed call and a next step, preserves history on return and closes with a reason", async () => {
-  const lead = await prisma.lead.create({
-    data: { assignedSalesManagerId: managerId, salesStage: "SCHOOL_BASE", inquiryType: "SCHOOL_BASE", studentName: "Ученик", schoolName: "Школа №1", phoneNumber: "+77770010021" },
-  });
-  const missed = { salesStage: "NO_ANSWER" };
-  const token = authorization(managerId);
-  const callbacks = `${salesPath}/${lead.id}/callbacks`;
-  const planned = new Date(Math.ceil((Date.now() + 3600_000) / 900_000) * 900_000).toISOString();
-  const { callback } = (
-    await request(app.getHttpServer()).post(callbacks).set("Authorization", token).send({ requestId: randomUUID(), reason: "NO_ANSWER", scheduledFor: planned }).expect(201)
-  ).body;
-  await stage(lead.id, missed).expect(409);
-  await request(app.getHttpServer()).patch(`${callbacks}/${callback.id}`).set("Authorization", token).send({ status: "COMPLETED" }).expect(200);
-  await stage(lead.id, missed).expect(409);
-  const next = await prisma.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, title: "Повторить звонок", dueAt: new Date(Date.now() + 3600_000) } });
-  assert.equal((await stage(lead.id, missed).expect(200)).body.salesStage, "NO_ANSWER");
-  await stage(lead.id, { salesStage: "SCHOOL_BASE" }).expect(409);
-  const back = (await stage(lead.id, { salesStage: "SCHOOL_BASE", reason: "Связались с учеником, интерес семьи ещё уточняется" }).expect(200)).body;
-  assert.equal(back.inquiryType, "SCHOOL_BASE");
-  assert.equal(back.schoolName, "Школа №1");
-  assert.equal(back.nextTask.id, next.id);
-  await stage(lead.id, { salesStage: "CLOSED_LOST" }).expect(409);
-  const close = { salesStage: "CLOSED_LOST", reason: "  Семья попросила прекратить общение  " };
-  const replies = await Promise.all([stage(lead.id, close).expect(200), stage(lead.id, close).expect(200)]);
+test("ordinary archive accepts a no-answer explanation on an incomplete deal", async () => {
+  for (const route of ["stage", "reject"]) {
+    const lead = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "ASSIGNED" } });
+    const reason = "Не удалось связаться";
+    const res = route === "stage" ? await stage(lead.id, { salesStage: "CLOSED_LOST", reason }).expect(200) : await contactApi(lead.id, "reject").send({ reason }).expect(201);
+    assert.equal(res.body.salesStage, "CLOSED_LOST");
+    assert.equal(res.body.rejectionReason, reason);
+  }
+});
+
+test("Incomplete deals may be archived and restoration requires the missing fields and reason", async () => {
+  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "ASSIGNED" } });
+  const task = await prisma.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, title: "Internal", dueAt: new Date(Date.now() + 3600_000) } });
+  const replies = await Promise.all([stage(lead.id, { salesStage: "CLOSED_LOST" }).expect(200), stage(lead.id, { salesStage: "CLOSED_LOST" }).expect(200)]);
   assert.equal(replies[0].body.status, "REJECTED");
-  assert.equal(replies[0].body.rejectionReason, "Семья попросила прекратить общение");
+  assert.equal(replies[0].body.rejectionReason, null);
   assert.equal(replies[0].body.rejectedAt, replies[1].body.rejectedAt);
+  assert((await prisma.leadTask.findUniqueOrThrow({ where: { id: task.id } })).cancelledAt);
   assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id, type: "LEAD_REJECTED" } }), 1);
-  assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id, type: "LEAD_SALES_STAGE_CHANGED" } }), 3);
-  assert(await prisma.leadCallback.findUnique({ where: { id: callback.id } }));
-  assert(await prisma.leadTask.findUnique({ where: { id: next.id } }));
-  const reopened = (await stage(lead.id, { salesStage: "SCHOOL_BASE", reason: "Семья снова обратилась" }).expect(200)).body;
+  const missing = (await stage(lead.id, { salesStage: "ASSIGNED" }).expect(409)).body.fields;
+  assert(missing.includes("reason"));
+  assert(missing.includes("studentName"));
+  await edit(lead.id, completeStageFields()).expect(200);
+  assert.deepEqual((await stage(lead.id, { salesStage: "ASSIGNED" }).expect(409)).body.fields, ["reason"]);
+  const reopened = (await stage(lead.id, { salesStage: "ASSIGNED", reason: "Семья снова обратилась" }).expect(200)).body;
   assert.equal(reopened.status, "NEW");
-  assert.equal(reopened.rejectionReason, null);
-  assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id, type: "LEAD_REJECTED" } }), 1);
+  assert.equal(reopened.rejectedAt, null);
+  assert.equal(reopened.assignedSalesManagerId, managerId);
+  const event = await prisma.leadActivity.findFirstOrThrow({ where: { leadId: lead.id, type: "LEAD_SALES_STAGE_CHANGED" }, orderBy: { id: "desc" } });
+  assert.equal((event.metadata as { reason: string }).reason, "Семья снова обратилась");
 });
 
-test("Sales requires saved meeting evidence and blocks a late return to missed calls", async () => {
-  const expertRole = await prisma.role.findUniqueOrThrow({ where: { code: "EXPERT" } });
-  const expert = await prisma.user.create({ data: { firstname: "Expert", lastname: "Kanban", email: `${randomUUID()}@example.test`, password: "unused", roleId: expertRole.id } });
-  const lead = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "IN_PROGRESS", phoneNumber: "+77770010022" } });
-  const now = Date.now();
-  await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(409);
-  await stage(lead.id, { salesStage: "PREPAYMENT_RECEIVED" }).expect(409);
-  await prisma.leadCallback.create({
-    data: { leadId: lead.id, salesManagerId: managerId, reason: "NO_ANSWER", status: "COMPLETED", scheduledFor: new Date(now - 3600_000), completedAt: new Date(now - 3600_000) },
+test("Changing a working stage preserves a real booking; archiving cancels it", async () => {
+  const expert = await prisma.user.create({
+    data: { firstname: "Expert", lastname: "Kanban", email: `${randomUUID()}@example.test`, password: "unused", role: { connect: { code: "EXPERT" } } },
   });
-  await prisma.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, title: "Договориться о следующем контакте", dueAt: new Date(now + 3600_000) } });
-  const call = await prisma.leadExpertCall.create({
-    data: { leadId: lead.id, salesManagerId: managerId, expertUserId: expert.id, startTime: new Date(now + 3600_000), endTime: new Date(now + 7200_000), status: "REQUESTED" },
-  });
-  await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(200);
-  await stage(lead.id, { salesStage: "NO_ANSWER", reason: "Не ответили на звонок" }).expect(409);
-  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED" }).expect(409);
-  const completion = { status: "COMPLETED" as const, startTime: new Date(now - 7200_000), endTime: new Date(now - 3600_000), completedAt: new Date(now) };
-  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { ...completion, outcome: "NO_SHOW" } });
-  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED" }).expect(409);
-  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { outcome: "CONTRACT" } });
-  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED" }).expect(409);
-  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { outcome: "FOLLOW_UP" } });
-  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED" }).expect(200);
-  await prisma.lead.update({ where: { id: lead.id }, data: { salesStage: "POTENTIAL_CLIENT" } });
-  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED" }).expect(409);
-  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED", reason: "Семья пока не готова выбрать пакет" }).expect(200);
-  await stage(lead.id, { salesStage: "NO_ANSWER", reason: "Не ответили после встречи" }).expect(409);
-  assert.equal(await prisma.leadExpertCall.count({ where: { leadId: lead.id } }), 1);
-
-  const booked = await prisma.lead.create({
+  const lead = await prisma.lead.create({
     data: { assignedSalesManagerId: managerId, assignedExpertUserId: expert.id, status: "CALL_SCHEDULED", salesStage: "CONSULTATION_SCHEDULED" },
   });
-  const planned = await prisma.leadExpertCall.create({
-    data: { leadId: booked.id, salesManagerId: managerId, expertUserId: expert.id, startTime: new Date(now + 3600_000), endTime: new Date(now + 7200_000), status: "CONFIRMED" },
+  await edit(lead.id, completeStageFields()).expect(200);
+  const now = Date.now();
+  const call = await prisma.leadExpertCall.create({
+    data: { leadId: lead.id, salesManagerId: managerId, expertUserId: expert.id, startTime: new Date(now + 3600_000), endTime: new Date(now + 7200_000), status: "CONFIRMED" },
   });
-  await stage(booked.id, { salesStage: "CLOSED_LOST", reason: "Семья отменила консультацию и отказалась от сопровождения" }).expect(200);
-  const cancelled = await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: planned.id } });
+  await stage(lead.id, { salesStage: "IN_PROGRESS" }).expect(200);
+  assert.deepEqual(await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } }), call);
+  assert.equal((await detail(lead.id).expect(200)).body.status, "CALL_SCHEDULED");
+  assert.equal((await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(200)).body.consultationDate, call.startTime.toISOString());
+  await stage(lead.id, { salesStage: "CLOSED_LOST" }).expect(200);
+  const cancelled = await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } });
   assert.equal(cancelled.status, "CANCELLED");
-  assert.equal(cancelled.startTime.getTime(), planned.startTime.getTime());
+  assert.equal(cancelled.startTime.getTime(), call.startTime.getTime());
 });
 
 test("Sales records an agreed offer after a held consultation and retries without duplication", async () => {
@@ -1622,6 +1631,32 @@ test("Sales records an agreed offer after a held consultation and retries withou
   assert.equal(history.length, 1);
   assert.equal((history[0].metadata as { evidence: { offer: { amount: number } } }).evidence.offer.amount, offer.amount);
   assert.equal(await prisma.leadTask.count({ where: { leadId: lead.id, title: offer.nextStep } }), 1);
+  const revised = { ...offer, packageName: "Новый пакет", nextStep: "Согласовать встречу" };
+  await submit(revised).expect(409);
+  await edit(lead.id, completeStageFields()).expect(200);
+  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED" }).expect(200);
+  await submit({ ...revised, currency: "USD" }).expect(409);
+  const accepted = await Promise.all([submit(revised).expect(201), submit(revised).expect(201)]);
+  assert(accepted.every(r => r.body.salesStage === "POTENTIAL_CLIENT"));
+  assert.equal(await prisma.leadTask.count({ where: { leadId: lead.id, title: revised.nextStep } }), 1);
+  assert.equal(await prisma.leadActivity.count({ where: { leadId: lead.id, type: "LEAD_SALES_STAGE_CHANGED", metadata: { path: ["reason"], equals: "OFFER_ACCEPTED" } } }), 2);
+  await stage(lead.id, { salesStage: "CONSULTATION_COMPLETED" }).expect(200);
+  await prisma.leadContractDraft.create({ data: { leadId: lead.id, data: {}, signedAt: new Date() } });
+  await submit(offer).expect(409);
+  await prisma.leadContractDraft.delete({ where: { leadId: lead.id } });
+  await prisma.leadPaymentReceipt.create({
+    data: {
+      leadId: lead.id,
+      reference: randomUUID(),
+      amount: 1,
+      currency: "KZT",
+      registeredById: managerId,
+      confirmedById: managerId,
+      confirmedAt: new Date(),
+      paidAt: new Date(),
+    },
+  });
+  await submit(offer).expect(409);
 });
 
 test("Sales combines city, branch, stage and search with pagination and matching city counts", async () => {
@@ -1645,7 +1680,7 @@ test("Sales combines city, branch, stage and search with pagination and matching
   await edit(third.id, { branchCode: "shymkent" }).expect(200);
   const unknown = await create(managerId, token, "other");
   await edit(unknown.id, { branchCode: "almaty" }).expect(200);
-  await create(otherManagerId, token, "shymkent");
+  const colleague = await create(otherManagerId, token, "shymkent");
   await create(null, token, "shymkent");
   const get = (endpoint: string, query: object) => request(app.getHttpServer()).get(endpoint).set("Authorization", authorization(managerId)).query(query);
   const filters = { branchCode: "almaty", search: token, status: "NEW", salesStage: "ASSIGNED" };
@@ -1670,11 +1705,11 @@ test("Sales combines city, branch, stage and search with pagination and matching
   await get(salesPath, { branchCode: "invalid" }).expect(400);
   const cityQuery = { source: source.code, city: "Шымкент", search: token };
   const allBranches = (await get(salesPath, cityQuery).expect(200)).body;
-  assert.equal(allBranches.meta.total, 3);
-  assert.deepEqual(new Set(allBranches.data.map((row: { id: number }) => row.id)), new Set([first.id, second.id, third.id]));
+  assert.equal(allBranches.meta.total, 4);
+  assert.deepEqual(new Set(allBranches.data.map((row: { id: number }) => row.id)), new Set([first.id, second.id, third.id, colleague.id]));
   const cityBuckets = (await get(`${salesPath}/cities`, cityQuery).expect(200)).body.data;
   assert.equal(cityBuckets.length, 1);
-  assert.equal(cityBuckets[0].count, 3);
+  assert.equal(cityBuckets[0].count, 4);
   const sameBranch = (await get(salesPath, { branchCode: "almaty", search: token }).expect(200)).body.data;
   assert.equal(sameBranch.find((row: { id: number }) => row.id === unknown.id)?.city, null);
 });
@@ -1781,7 +1816,7 @@ test("Express OTHER text survives ingestion and is returned in the authorized Sa
 
   await request(app.getHttpServer()).get(`/api/v1/sales/leads/${leadId}`).expect(401);
   await prisma.lead.update({ where: { id: leadId }, data: { assignedSalesManagerId: otherManagerId } });
-  await detail(leadId).expect(404);
+  await detail(leadId).expect(200);
   const owned = await detail(leadId, otherManagerId).expect(200);
   assert.equal(owned.body.submissions[0].normalizedPayload.studyFieldsOther, "Архитектура");
 });

@@ -98,7 +98,7 @@ export function reportBalances(now: Date) {
         COALESCE(money.gross, 0) - COALESCE(money.refunded, 0) AS net, plan.credited,
         COALESCE(plan.positive AND plan.planned = t.price, false) AS plan_verified,
         COALESCE(plan.unverified, false) OR COALESCE(
-          ((l.status = 'CONVERTED' OR l.stage = 'PREPAYMENT_RECEIVED' OR t.support_at IS NOT NULL
+          ((l.status = 'CONVERTED' OR l.legacy_prepayment_marker OR t.support_at IS NOT NULL
              OR t.manual_at IS NOT NULL OR t.paid_marker IS NOT NULL OR t.contract_status = 'PAID') AND COALESCE(money.gross, 0) = 0)
           OR ((t.contract_status = 'PAID' OR t.paid_marker IS NOT NULL) AND COALESCE(money.gross, 0) < t.price), false
         ) AS history_unverified

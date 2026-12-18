@@ -313,6 +313,7 @@ test("authorized streaming/download support audio ranges without exposing creden
   assert.equal(partial.headers["content-range"], `bytes 0-2/${audio.length}`);
   assert.match((await http(manager, "get", path + "?download=true").expect(200)).headers["content-disposition"], /^attachment/);
   await http(other, "get", path).expect(404);
+  assert(!(await feed(row.id, other).expect(200)).body.data.some((e: any) => e.source === "phone" || e.type === "PHONE_CALL"));
   await http(expert, "get", path).expect(403);
   for (const actor of [director, company]) await http(actor, "get", path).expect(200);
   await db.lead.update({ where: { id: row.id }, data: { assignedSalesManagerId: other } });

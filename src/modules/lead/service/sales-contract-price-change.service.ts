@@ -148,11 +148,7 @@ export class SalesContractPriceChangeService {
         message: "A signed contract cannot be changed until the approved amendment process is defined",
       });
     }
-    if (
-      contract ||
-      !["RECALL", "CONTRACT_PENDING"].includes(lead.status) ||
-      !["CONSULTATION_COMPLETED", "POTENTIAL_CLIENT", "PREPAYMENT_RECEIVED"].includes(lead.salesStage ?? "")
-    ) {
+    if (contract || !["RECALL", "CONTRACT_PENDING"].includes(lead.status) || lead.salesStage === "CLOSED_LOST") {
       throw new ConflictException("Deal must have an unsigned Sales agreement");
     }
     const offer = await findRecordedContractOffer(tx, lead.id);

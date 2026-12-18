@@ -255,7 +255,20 @@ test("manual lead writes expose optional frontend metrics while preview keeps it
   }
   const quickCreate = doc.components.schemas.CreateManualLeadV2Dto;
   assert.equal(quickCreate.properties.salesStage.default, "UNPROCESSED");
-  assert.deepEqual(quickCreate.properties.salesStage.enum, ["UNPROCESSED", "ASSIGNED", "SCHOOL_BASE", "IN_PROGRESS"]);
+  assert.deepEqual(quickCreate.properties.salesStage.enum, [
+    "UNPROCESSED",
+    "ASSIGNED",
+    "SCHOOL_BASE",
+    "NO_ANSWER",
+    "IN_PROGRESS",
+    "CONSULTATION_SCHEDULED",
+    "CONSULTATION_COMPLETED",
+    "POTENTIAL_CLIENT",
+    "CLOSED_LOST",
+    "PREPAYMENT_RECEIVED",
+  ]);
+  assert.ok(operation("/sales/v2/leads/reserve-number", "post"));
+  assert.ok(!quickCreate.required?.includes("reservedLeadId"));
   assert.ok(!quickCreate.required?.includes("phone"));
   assert.ok(!quickCreate.required?.includes("email"));
   assert.match(operation("/sales/v2/leads", "post").description, /together/);
@@ -301,6 +314,12 @@ test("Sales documents task list filters, manual creation, completion and deletio
 test("Sales documents the commercial stage move separately from profile edits", () => {
   const move = operation("/sales/leads/{id}/stage", "patch");
   assert.match(move.requestBody.content["application/json"].schema.$ref, /ChangeSalesStageDto$/);
+  assert.deepEqual(schema("/sales/leads/{id}/stage", "patch"), schema("/sales/leads/{id}", "patch"));
+  const conflicts = schema("/sales/leads/{id}/stage", "patch", "409").oneOf;
+  assert.deepEqual(conflicts[0].required, ["code", "message", "targetStage", "fields"]);
+  assert.equal(conflicts[0].properties.fields.items.type, "string");
+  assert.deepEqual(conflicts[1].properties.code.enum, ["NO_ANSWER_CYCLE_INCOMPLETE"]);
+  assert.deepEqual(conflicts[2].properties.statusCode.enum, [409]);
   const dto = doc.components.schemas.ChangeSalesStageDto;
   assert.deepEqual(dto.required, ["salesStage"]);
   assert.equal(dto.properties.expectedStage.nullable, true);

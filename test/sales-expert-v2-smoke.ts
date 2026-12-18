@@ -102,12 +102,13 @@ async function main() {
   assert(result.created);
   const { lead } = result;
   assert.equal(lead.status, "NEW");
-  assert.equal(lead.assignedSalesManagerId, null);
-  checked("manual parent lead: optional email, partial questionnaire, separate acceptance");
-  const claims = await Promise.all([sales.accept(lead.id, manager.id), sales.accept(lead.id, otherManager.id)]);
+  assert.equal(lead.assignedSalesManagerId, manager.id);
+  checked("manual parent lead: automatically assigned, optional email, partial questionnaire");
+  const pooled = await prisma.lead.create({ data: { phoneNumber: "+77770000002" } });
+  const claims = await Promise.all([sales.accept(pooled.id, manager.id), sales.accept(pooled.id, otherManager.id)]);
   assert.equal(claims.filter(Boolean).length, 1);
-  const owner = claims[0] ? manager : otherManager;
-  await assert.rejects(manual.saveAnswers(claims[0] ? otherManager.id : manager.id, lead.id, { role: "parent", locale: "ru", answers: [] }));
+  const owner = manager;
+  await assert.rejects(manual.saveAnswers(otherManager.id, lead.id, { role: "parent", locale: "ru", answers: [] }));
   await manual.saveAnswers(owner.id, lead.id, { role: "parent", locale: "kk", answers: [{ questionId: "city", optionId: "almaty" }] });
   const { cityOverride: city, ...qualification } = bookingQualification;
   await sales.updateDetails(lead.id, owner.id, qualification);
@@ -127,7 +128,6 @@ async function main() {
   assert.equal(await prisma.leadExpertCall.count({ where: { leadId: lead.id } }), 0);
   await assert.rejects(guests.guestAccess(preview.invitationId));
   const { lead: rival } = await manual.create(owner.id, { ...draft, name: "Rival" });
-  await sales.accept(rival.id, owner.id);
   await sales.updateDetails(rival.id, owner.id, { ...qualification, city: "Шымкент" });
   const rivalPreview = await calls.preview(owner.id, rival.id, booking);
   const booked = await calls.savePreview(owner.id, lead.id, preview.invitationId);
@@ -213,7 +213,13 @@ async function main() {
     (await prisma.studentPackage.findUniqueOrThrow({ where: { studentId_expertId: { studentId: conversion.contract.studentId, expertId: profile.id } } })).totalSlots,
     10,
   );
-  await assert.rejects(sales.reject(lead.id, owner.id, "Late rejection"));
+  const paidContract = await prisma.contract.findUniqueOrThrow({ where: { id: conversion.contract.id }, include: { installments: true } });
+  await sales.reject(lead.id, owner.id, "Archive placement");
+  const archived = await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } });
+  assert.equal(archived.status, "CONVERTED");
+  assert.equal(archived.salesStage, "CLOSED_LOST");
+  assert.deepEqual(await prisma.contract.findUniqueOrThrow({ where: { id: conversion.contract.id }, include: { installments: true } }), paidContract);
+  assert.equal((await prisma.studentPortrait.findUniqueOrThrow({ where: { userId: conversion.contract.studentId } })).consultantProfileId, profile.id);
   checked("expert acceptance after director approval atomically converts and assigns a signed and paid deal");
   const offlinePreview = await calls.preview(owner.id, rival.id, { ...booking, format: "OFFICE", officeCode: "shymkent" });
   assert.equal(offlinePreview.guestUrl, null);
@@ -237,14 +243,12 @@ async function main() {
   checked("offline uses the same confirmation flow without JaaS; unsupported office and duration rejected; existing account/contract guarded");
   // Competing previews on different leads must not reserve the same expert slot.
   const third = (await manual.create(owner.id, { ...draft, name: "Third" })).lead;
-  await sales.accept(third.id, owner.id);
   await sales.updateDetails(third.id, owner.id, { ...qualification, city });
   const previews = await Promise.all([calls.preview(owner.id, rival.id, booking), calls.preview(owner.id, third.id, booking)]);
   const collision = await Promise.allSettled([calls.savePreview(owner.id, rival.id, previews[0].invitationId), calls.savePreview(owner.id, third.id, previews[1].invitationId)]);
   assert.equal(collision.filter(r => r.status === "fulfilled").length, 1);
   checked("simultaneous booking race admits one reservation");
   const fourth = (await manual.create(owner.id, { ...draft, name: "Fourth" })).lead;
-  await sales.accept(fourth.id, owner.id);
   await sales.updateDetails(fourth.id, owner.id, { ...qualification, city });
   const laterBooking = { ...booking, startTime: new Date(start.getTime() + 4500_000).toISOString(), endTime: new Date(start.getTime() + 8100_000).toISOString() };
   const duplicatePreview = await calls.preview(owner.id, fourth.id, laterBooking);
@@ -254,7 +258,6 @@ async function main() {
   ]);
   assert.equal(sameSave[0].id, sameSave[1].id);
   const fifth = (await manual.create(owner.id, { ...draft, name: "Fifth" })).lead;
-  await sales.accept(fifth.id, owner.id);
   await sales.updateDetails(fifth.id, owner.id, { ...qualification, city });
   const cancellationPreview = await calls.preview(owner.id, fifth.id, {
     ...booking,

@@ -1,3 +1,4 @@
+import { confirmedLeadReceipt } from "../domain/sales-payment-receipts";
 import { leadTransaction } from "../domain/lead-transaction";
 import { leadStatusUpdate } from "../domain/lead-status";
 import { assertLeadOfficeCity } from "../domain/lead-office";
@@ -176,7 +177,10 @@ export class LeadExpertCallService {
       assertDealNotPaused(lead);
       await assertContactAllowed(tx, lead);
       if (lead.contractId || ["CONTRACT_PENDING", "CONVERTED"].includes(lead.status)) throw new ConflictException("Lead is already being converted");
-      if (lead.salesStage === "CLOSED_LOST" || lead.salesStage === "PREPAYMENT_RECEIVED") throw new ConflictException("The deal is closed for booking");
+      if (lead.salesStage === "CLOSED_LOST" || lead.status === "REJECTED" || lead.legacyPrepaymentMarker) throw new ConflictException("The deal is closed for booking");
+      if (await tx.leadPaymentReceipt.findFirst({ where: { leadId, ...confirmedLeadReceipt(new Date()), amount: { gt: 0 } }, select: { id: true } })) {
+        throw new ConflictException("The deal is closed for booking");
+      }
       assertLeadBookingQualification(lead, lead.submissions[0]);
       if (booking) {
         // Saving and cancelling a preview must serialize on the same invitation.

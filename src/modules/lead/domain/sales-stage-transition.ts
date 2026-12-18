@@ -1,9 +1,8 @@
 import { ConflictException } from "@nestjs/common";
 import type { Lead, Prisma, SalesStage } from "generated/prisma/client";
 import { LEAD_ACTIVITY } from "./lead.constants";
-import { noAnswerCycle } from "./no-answer-cycle";
-import { assertDealNotPaused } from "./deal-pause";
-import { assertContactAllowed } from "./sales-contact-restriction";
+import { normalizePhoneNumber } from "./phone-number";
+import { salesStudentName } from "./sales-lead-display";
 
 const stageOrder: Record<SalesStage, number> = {
   UNPROCESSED: 0,
@@ -72,104 +71,48 @@ export async function consultationOutcomeStage(
   return { salesStage: target };
 }
 
-async function nextStep(tx: Prisma.TransactionClient, lead: Lead, managerId: number, now: Date) {
-  const task = await tx.leadTask.findFirst({
-    where: { leadId: lead.id, assigneeId: managerId, completedAt: null, cancelledAt: null, dueAt: { gt: now } },
-    orderBy: [{ dueAt: "asc" }, { id: "asc" }],
-    select: { id: true },
-  });
-  if (task) return { nextTaskId: task.id };
-  const callback = await tx.leadCallback.findFirst({
-    where: { leadId: lead.id, salesManagerId: managerId, status: "SCHEDULED", scheduledFor: { gt: now } },
-    orderBy: [{ scheduledFor: "asc" }, { id: "asc" }],
-    select: { id: true },
-  });
-  if (!callback) throw new ConflictException("Schedule the next action before changing the stage");
-  return { nextCallbackId: callback.id };
-}
+type StageCard = Pick<
+  Lead,
+  | "id"
+  | "studentName"
+  | "role"
+  | "displayName"
+  | "studyAbroadPlan"
+  | "assignedSalesManagerId"
+  | "firstName"
+  | "lastName"
+  | "phoneNumber"
+  | "inquiryType"
+  | "originalSourceText"
+  | "status"
+  | "salesStage"
+> & { city: string | null; targetCountry: unknown; source: unknown };
 
-/** Validates the destination against facts already recorded on the deal. */
-export async function salesStageEvidence(tx: Prisma.TransactionClient, lead: Lead, managerId: number, target: SalesStage, reason?: string): Promise<Prisma.InputJsonObject> {
-  if (target === "UNPROCESSED" || target === "ASSIGNED") throw new ConflictException("Use the lead assignment workflow to move to this stage");
-  if (target === "POTENTIAL_CLIENT") throw new ConflictException("The agreed paid offer must be recorded before moving to this stage");
-  if (target === "PREPAYMENT_RECEIVED") throw new ConflictException("The payment confirmation workflow controls this stage");
-  if (lead.salesStage === "PREPAYMENT_RECEIVED" || lead.status === "CONVERTED") throw new ConflictException("A paid or converted deal cannot be moved manually");
-  if (await tx.leadContractDraft.findFirst({ where: { leadId: lead.id, signedAt: { not: null } }, select: { leadId: true } })) {
-    throw new ConflictException("A signed contract prevents a manual stage change");
-  }
-  const contractStarted = !!lead.contractId || lead.status === "CONTRACT_PENDING";
-  const movingBack = lead.salesStage !== null && stageOrder[target] < stageOrder[lead.salesStage];
-  if ((movingBack || target === "CLOSED_LOST" || lead.status === "REJECTED") && !reason?.trim())
-    throw new ConflictException("Provide the reason for closing or moving the deal back");
-
-  const now = new Date();
-  if (target === "CLOSED_LOST") {
-    if (contractStarted) throw new ConflictException("The deal is already in the contract process");
-    return {};
-  }
-
-  if (target === "CONSULTATION_SCHEDULED" || target === "CONSULTATION_COMPLETED") {
-    if (
-      lead.contractId &&
-      (await tx.contractInstallment.findFirst({
-        where: { contractId: lead.contractId, paidAt: { not: null }, confirmedAt: { not: null }, confirmedByUserId: { not: null }, amount: { gt: 0 } },
-        select: { id: true },
-      }))
-    )
-      throw new ConflictException("A confirmed payment prevents this transition");
-    const call = await tx.leadExpertCall.findFirst({
-      where: { leadId: lead.id, ...(target === "CONSULTATION_SCHEDULED" ? scheduledCalls : completedCalls(now)) },
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      select: { id: true, format: true },
+/** Manual Kanban placement requires saved card data, with factual workflows handled by their own endpoints. */
+export function assertSalesStageFields(card: StageCard, target: SalesStage, reason?: string, consultationDate?: Date | null) {
+  if (target === "CLOSED_LOST") return;
+  const fields: string[] = [];
+  if (!salesStudentName(card)) fields.push("studentName");
+  if (!card.city?.trim()) fields.push("city");
+  if (!card.targetCountry) fields.push("targetCountryIds");
+  if (!card.studyAbroadPlan) fields.push("studyAbroadPlan");
+  if (!card.assignedSalesManagerId) fields.push("assignedSalesManagerId");
+  if (!card.firstName?.trim()) fields.push("firstName");
+  if (!card.lastName?.trim()) fields.push("lastName");
+  if (!card.phoneNumber || !normalizePhoneNumber(card.phoneNumber)) fields.push("phone");
+  if (!card.inquiryType) fields.push("inquiryType");
+  if (!card.source) fields.push("source");
+  if (!card.originalSourceText?.trim()) fields.push("originalSourceText");
+  if (target === "CONSULTATION_SCHEDULED" && !consultationDate) fields.push("consultationDate");
+  if ((card.salesStage === "CLOSED_LOST" || card.status === "REJECTED") && !reason?.trim()) fields.push("reason");
+  if (fields.length) {
+    throw new ConflictException({
+      code: "LEAD_STAGE_FIELDS_REQUIRED",
+      message: "Fill in the required deal fields before changing the stage",
+      targetStage: target,
+      fields,
     });
-    if (!call) throw new ConflictException(target === "CONSULTATION_SCHEDULED" ? "A saved consultation booking is required" : "A consultation recorded as held is required");
-    return { callId: call.id, format: call.format };
   }
-
-  if (
-    contractStarted ||
-    lead.status === "CALL_SCHEDULED" ||
-    lead.status === "OFFICE_INVITED" ||
-    (await tx.leadExpertCall.findFirst({
-      where: { leadId: lead.id, OR: [activeCalls, completedCalls(now)] },
-      select: { id: true },
-    }))
-  )
-    throw new ConflictException("A deal with an active or held consultation or an ongoing contract cannot return to an early stage");
-
-  if (target === "SCHOOL_BASE") {
-    const student = lead.studentId || lead.studentName?.trim() || (lead.role === "student" && lead.displayName?.trim());
-    if (lead.inquiryType !== "SCHOOL_BASE" || !lead.schoolName?.trim() || !student || !(lead.phoneNumber || lead.email) || lead.familyInterestConfirmed) {
-      throw new ConflictException("School base requires an identified school inquiry, a contact and family interest still to be confirmed");
-    }
-  }
-  if (target === "IN_PROGRESS") {
-    if (!hasWorkingQualification(lead)) throw new ConflictException("Confirm family interest and record the request and qualification first");
-    const contact = await tx.leadContactAttempt.findFirst({
-      where: { leadId: lead.id, outcome: { in: ["CONTACTED", "CALL_BACK_REQUESTED"] }, occurredAt: { lte: now } },
-      select: { id: true },
-    });
-    const call = !contact && (await tx.salesPhoneCall.findFirst({ where: { leadId: lead.id, result: "SUCCESS", startedAt: { lte: now } }, select: { id: true } }));
-    if (!contact && !call) throw new ConflictException({ code: "CONTACT_NOT_RECORDED", message: "Record an actual dialogue with the family before moving into work" });
-  }
-  if (target === "NO_ANSWER") {
-    assertDealNotPaused(lead);
-    await assertContactAllowed(tx, lead);
-    if (await tx.leadContactAttempt.findFirst({ where: { leadId: lead.id }, select: { id: true } })) {
-      if (!(await noAnswerCycle(tx, lead.id)).callCount) throw new ConflictException("Record an unanswered call in the current cycle");
-      return nextStep(tx, lead, managerId, now);
-    }
-    const attempt =
-      lead.phoneNumber &&
-      (await tx.leadCallback.findFirst({
-        where: { leadId: lead.id, reason: "NO_ANSWER", status: "COMPLETED", completedAt: { lte: now } },
-        orderBy: [{ completedAt: "desc" }, { id: "desc" }],
-        select: { id: true },
-      }));
-    if (!attempt) throw new ConflictException("Record a completed call attempt with the NO_ANSWER outcome first");
-    return { callbackId: attempt.id, ...(await nextStep(tx, lead, managerId, now)) };
-  }
-  return nextStep(tx, lead, managerId, now);
 }
 
 export function recordSalesStageChange(

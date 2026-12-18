@@ -70,10 +70,6 @@ export async function noAnswerCycle(tx: Prisma.TransactionClient, leadId: number
   };
 }
 
-export function isNoAnswerClosure(reason: string, code?: string) {
-  return code === "NO_ANSWER" || /^(?:недозвон|не дозвон|не удалось связаться|нет ответа|no[ _-]?answer)/iu.test(reason.trim());
-}
-
 export async function assertNoAnswerClosure(tx: Prisma.TransactionClient, lead: Lead) {
   if (!(await canUseNoAnswerCycle(tx, lead)) || !(await noAnswerCycle(tx, lead.id)).readyToClose) {
     throw new ConflictException({ code: "NO_ANSWER_CYCLE_INCOMPLETE", message: "Review three calls on different days and times and record the messaging outcome before closing" });

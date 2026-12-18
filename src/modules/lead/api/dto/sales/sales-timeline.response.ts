@@ -149,7 +149,7 @@ const variants: Schema[] = [
   ),
   ...Object.entries({
     LEAD_CREATED: object({ source: str }, []),
-    LEAD_ACCEPTED: object({ managerId: integer, manager: nullable(user) }, []),
+    LEAD_ACCEPTED: object({ managerId: integer, manager: nullable(user), salesStage: str }, []),
     LEAD_SALES_STAGE_CHANGED: object({ from: nullable(str), to: str, reason: nullable(str) }, []),
     LEAD_RESPONSIBLE_CHANGED: object(
       {

@@ -442,7 +442,7 @@ async function manualLead(role: "parent" | "student") {
   const dto = identity();
   const result = await manual.create(managerId, { name: dto.firstname, phone: dto.phone, email: dto.email, role, locale: "ru", answers: [] });
   assert(result.created);
-  assert(await sales.accept(result.lead.id, managerId));
+  assert.equal(result.lead.assignedSalesManagerId, managerId);
   return result.lead;
 }
 
@@ -451,7 +451,7 @@ for (const role of ["parent", "student"] as const) {
     const lead = await manualLead(role);
     const saved = await manual.saveAnswers(managerId, lead.id, { role, locale: "kk", answers: [] });
     assert.equal((saved.normalizedPayload as Prisma.JsonObject).preferredLanguage, "kk");
-    const detail = await sales.findOwnedDetail(lead.id, managerId);
+    const detail = await sales.findVisibleDetail(lead.id, managerId);
     const list = await sales.list(managerId, { status: "NEW", page: 1, limit: 20, search: lead.email! });
     const row = list.data.find(row => row.id === lead.id);
     assert(row && "preferredLanguage" in row);
@@ -498,7 +498,7 @@ test("manual creation accepts required contacts with the questionnaire omitted",
   assert(result.created);
   const { lead } = result;
   assert.equal(lead.status, "NEW");
-  assert.equal(lead.assignedSalesManagerId, null);
+  assert.equal(lead.assignedSalesManagerId, managerId);
   const snapshot = await prisma.leadSubmission.findFirstOrThrow({ where: { leadId: lead.id } });
   assert.deepEqual(((snapshot.normalizedPayload as Prisma.JsonObject).questionnaire as Prisma.JsonObject).answers, []);
 });
@@ -616,7 +616,7 @@ test("Sales review: summary preserves queue visibility with one grouped query", 
   });
   await prisma.lead.createMany({ data: [{ status: "NEW" }, { status: "RECALL" }] });
   const summary = await sales.summary(owner.id);
-  for (const status of statuses) assert.equal(summary[status], baseline[status] + (status === "NEW" ? 2 : 1), status);
+  for (const status of statuses) assert.equal(summary[status], baseline[status] + (status === "NEW" ? 3 : 2), status);
 });
 
 test("Sales review: numeric phone searches cannot overflow a PostgreSQL lead ID", async () => {
@@ -634,7 +634,7 @@ test("Sales review: equal submission timestamps still return the latest snapshot
   const receivedAt = new Date();
   await prisma.leadSubmission.create({ data: { leadId: lead.id, sourceId: source.id, receivedAt, rawPayload: {}, metrics: { score: 1 } } });
   const newest = await prisma.leadSubmission.create({ data: { leadId: lead.id, sourceId: source.id, receivedAt, rawPayload: {}, metrics: { score: 2 } } });
-  assert.equal((await sales.findOwnedDetail(lead.id, managerId))?.submissions[0].id, newest.id);
+  assert.equal((await sales.findVisibleDetail(lead.id, managerId))?.submissions[0].id, newest.id);
   const result = await sales.list(managerId, { status: "RECALL", search: String(lead.id), page: 1, limit: 10 });
   const row = result.data.find(row => row.id === lead.id);
   assert(row && "submissions" in row);

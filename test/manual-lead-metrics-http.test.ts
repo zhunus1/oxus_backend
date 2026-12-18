@@ -92,16 +92,16 @@ after(async () => {
   else process.env.JWT_SECRET = originalSecret;
 });
 
-test("quick create accepts one contact and returns an anonymized queue preview", async () => {
+test("quick create accepts one contact and assigns the creator even on UNPROCESSED", async () => {
   for (const input of [{ phone: "+7 (771) 002-01-70" }, { email: `test-${randomUUID()}@example.test` }]) {
     const result = await create(input).expect(201);
     const leadId = result.body.lead.id;
     const lead = await prisma.lead.findUniqueOrThrow({ where: { id: leadId }, include: { originSource: true, submissions: true, tasks: true } });
-    assert.deepEqual(result.body, {
-      created: true,
-      lead: { id: leadId, title: `Заявка №${leadId}`, dealName: `Заявка №${leadId}`, status: "NEW", salesStage: "UNPROCESSED", createdAt: lead.createdAt.toISOString() },
-    });
-    assert.equal(lead.assignedSalesManagerId, null);
+    assert.equal(result.body.created, true);
+    assert.equal(result.body.lead.id, leadId);
+    assert.equal(result.body.lead.dealName, `Сделка #${leadId}`);
+    assert.equal(result.body.lead.salesStage, "UNPROCESSED");
+    assert.equal(lead.assignedSalesManagerId, managerId);
     assert.equal(lead.displayName, null);
     assert.equal(lead.role, null);
     assert.equal(lead.preferredLanguage, null);
@@ -109,7 +109,7 @@ test("quick create accepts one contact and returns an anonymized queue preview",
     assert.deepEqual(lead.tasks, []);
     assert.deepEqual(lead.submissions[0].rawPayload, input);
     assert.equal(lead.submissions[0].metrics, null);
-    assert.equal(createdEvents.filter(id => id === leadId).length, 1);
+    assert.equal(updatedEvents.filter(id => id === leadId).length, 1);
   }
   const count = await prisma.lead.count();
   await create({ name: "No contact" }).expect(400);
@@ -125,7 +125,7 @@ test("quick create accepts one contact and returns an anonymized queue preview",
   assert.equal(saved.metrics, null);
 });
 
-test("quick create assigns the chosen working stage and requires evidence for other stages", async () => {
+test("quick create assigns the creator and validates working stage fields", async () => {
   const contact = { phone: "+77710020171" };
   const created = await create({ ...contact, salesStage: "ASSIGNED" }).expect(201);
   const leadId = created.body.lead.id;
@@ -133,31 +133,40 @@ test("quick create assigns the chosen working stage and requires evidence for ot
   assert.equal(lead.assignedSalesManagerId, managerId);
   assert.equal(lead.salesStage, "ASSIGNED");
   assert(lead.acceptedAt);
-  assert.equal(lead.tasks.length, 1);
-  assert.equal(lead.tasks[0].assigneeId, managerId);
-  assert.equal(lead.tasks[0].title, "Первый контакт");
+  assert.equal(lead.tasks.length, 0);
   assert(!createdEvents.includes(leadId));
   assert(updatedRecipients.some(event => event.id === leadId && event.userId === managerId));
 
   await create({ ...contact, salesStage: "SCHOOL_BASE" }).expect(400);
-  const school = await create({ ...contact, salesStage: "SCHOOL_BASE", schoolName: "Fixture school", studentName: "Pupil" }).expect(201);
+  const country = await prisma.country.findFirstOrThrow();
+  const full = {
+    ...contact,
+    studentName: "Pupil",
+    firstName: "Parent",
+    lastName: "Test",
+    city: "Алматы",
+    targetCountryIds: [country.id],
+    studyAbroadPlan: "PREPARING",
+    originalSourceText: "Office",
+  };
+  const school = await create({ ...full, salesStage: "SCHOOL_BASE", schoolName: "Fixture school" }).expect(201);
   assert.equal(school.body.lead.salesStage, "SCHOOL_BASE");
   assert.equal(school.body.lead.inquiryType, "SCHOOL_BASE");
   assert.equal(school.body.lead.originSource.code, "school-base");
   assert.equal(school.body.lead.assignedSalesManagerId, managerId);
-  assert.equal(school.body.lead.title, "Pupil");
+  assert.match(school.body.lead.title, /^Pupil — Алматы — /);
 
-  await create({ ...contact, salesStage: "IN_PROGRESS" }).expect(400);
+  await create({ ...contact, salesStage: "IN_PROGRESS" }).expect(409);
   const nextAction = { title: "Обсудить сроки", dueAt: new Date(Date.now() + 3600_000).toISOString() };
   const workingDeal = {
-    ...contact,
+    ...full,
     salesStage: "IN_PROGRESS",
     familyInterestConfirmed: true,
     request: "Уточнить варианты поступления",
     qualification: "NEEDS_CLARIFICATION",
     nextAction,
   };
-  await create({ ...workingDeal, familyInterestConfirmed: false }).expect(400);
+
   await create({ ...workingDeal, nextAction: { ...nextAction, dueAt: nextAction.dueAt.slice(0, -1) } }).expect(400);
   await create({ ...workingDeal, nextAction: { ...nextAction, dueAt: "2000-01-01T00:00:00Z" } }).expect(400);
   const inProgress = await create(workingDeal).expect(201);
@@ -170,10 +179,20 @@ test("quick create assigns the chosen working stage and requires evidence for ot
   assert.equal(task.dueAt.toISOString(), nextAction.dueAt);
 
   const count = await prisma.lead.count();
-  for (const salesStage of ["NO_ANSWER", "CONSULTATION_SCHEDULED", "CONSULTATION_COMPLETED", "POTENTIAL_CLIENT", "PREPAYMENT_RECEIVED", "CLOSED_LOST"]) {
-    await create({ ...contact, salesStage }).expect(400);
+  for (const salesStage of ["NO_ANSWER", "CONSULTATION_SCHEDULED", "CONSULTATION_COMPLETED", "POTENTIAL_CLIENT", "PREPAYMENT_RECEIVED"]) {
+    await create({ ...contact, salesStage }).expect(409);
   }
   assert.equal(await prisma.lead.count(), count);
+  for (const salesStage of ["NO_ANSWER", "CONSULTATION_COMPLETED", "POTENTIAL_CLIENT", "PREPAYMENT_RECEIVED"]) {
+    const result = (await create({ ...full, salesStage }).expect(201)).body.lead;
+    assert.equal(result.salesStage, salesStage);
+    assert.equal(result.assignedSalesManagerId, managerId);
+    assert.equal(result.status, "NEW");
+  }
+  assert.deepEqual((await create({ ...full, salesStage: "CONSULTATION_SCHEDULED" }).expect(409)).body.fields, ["consultationDate"]);
+  const consultationDate = new Date(Date.now() + 3600_000).toISOString();
+  assert.equal((await create({ ...full, salesStage: "CONSULTATION_SCHEDULED", consultationDate }).expect(201)).body.lead.consultationDate, consultationDate);
+  assert.equal((await create({ ...contact, salesStage: "CLOSED_LOST" }).expect(201)).body.lead.status, "REJECTED");
 });
 
 test("quick create can record an inbound source and an independent contact channel", async () => {
@@ -215,15 +234,15 @@ test("repeat inquiries link to the same sale by student, year and service, inclu
   assert.equal(persisted.contactChannel, null);
   assert(persisted.submissions.some(submission => submission.source.code === "whatsapp"));
   assert.equal(persisted.submissions.length, 3);
-  assert.equal(persisted.tasks.length, 1);
+  assert.equal(persisted.tasks.length, 0);
   assert(updatedRecipients.some(event => event.id === leadId && event.userId === managerId));
   assert(!updatedRecipients.some(event => event.id === leadId && event.userId === otherManagerId));
   const sales = new SalesLeadRepository(prisma);
-  const detail = await sales.findOwnedDetail(leadId, managerId);
+  const detail = await sales.findVisibleDetail(leadId, managerId);
   assert.equal(detail.submissions.length, 1);
   assert.equal(detail.repeatInquiries.length, 2);
   assert(detail.repeatInquiries.some((submission: { rawPayload: { email?: string } }) => submission.rawPayload.email === "updated@example.test"));
-  assert.equal(await sales.findOwnedDetail(leadId, otherManagerId), null);
+  assert.deepEqual(await sales.findVisibleDetail(leadId, otherManagerId), detail);
   const { data } = await sales.list(managerId, { search: `${leadId}`, page: 1, limit: 10 });
   const row = data.find((item: { id: number }) => item.id === leadId);
   assert.equal(row.city, "Алматы");
@@ -244,14 +263,14 @@ test("manual creation saves exact frontend results and keeps original contacts, 
   assert.equal(response.body.created, true);
   const lead = await prisma.lead.findUniqueOrThrow({ where: { id: leadId }, include: { originSource: true, submissions: true } });
   assert.equal(lead.originSource.code, "office-manual");
-  assert.equal(lead.assignedSalesManagerId, null);
+  assert.equal(lead.assignedSalesManagerId, managerId);
   assert.equal(lead.createdByUserId, managerId);
   assert.equal(lead.status, "NEW");
   const submission = lead.submissions[0];
   assert.deepEqual(submission.rawPayload, body);
   assert.deepEqual(submission.metrics, { ...metrics, provisional: true });
   assert.deepEqual((submission.normalizedPayload as any).questionnaire.metrics, submission.metrics);
-  assert.equal(createdEvents.filter(id => id === leadId).length, 1);
+  assert.equal(updatedEvents.filter(id => id === leadId).length, 1);
 });
 
 test("submitted questionnaires and quiz versions retain server-calculated results", async () => {
@@ -289,7 +308,7 @@ test("saving answers appends frontend metrics without changing the old snapshot;
   assert.deepEqual(saved.body.normalizedPayload.questionnaire.metrics, saved.body.metrics);
   assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: leadId } })).preferredLanguage, "kk");
   assert.deepEqual(await prisma.leadSubmission.findUniqueOrThrow({ where: { id: original.id } }), original);
-  assert.equal(updatedEvents.filter(id => id === leadId).length, 1);
+  assert.equal(updatedEvents.filter(id => id === leadId).length, 2);
   const legacy = await save(leadId, { role: "student", locale: "ru", answers }).expect(200);
   assert.deepEqual(legacy.body.metrics, { score: 20, percent: 2, universities: 2, provisional: true });
   await save(leadId, { role: "student", locale: "ru", answers, ...metrics }, otherManagerId).expect(404);

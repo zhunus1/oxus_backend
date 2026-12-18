@@ -9,33 +9,11 @@ import { LeadIngestionRepository } from "../repository/lead-ingestion.repository
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 import { CalculatorQuestionnaireService } from "./calculator-questionnaire.service";
 import { readFrontendLeadMetrics } from "../domain/lead-metrics";
-import { assignFirstContactTask } from "../domain/first-contact-task";
+import { firstContactDueAt } from "../domain/first-contact-task";
 import { recordInitialAssignment } from "../domain/task-sla-notification";
 import { isContactRestricted } from "../domain/sales-contact-restriction";
-import { hasWorkingQualification } from "../domain/sales-stage-transition";
-
-function initialStage(dto: CreateManualLeadV2Dto) {
-  const stage = dto.salesStage ?? "UNPROCESSED";
-  switch (stage) {
-    case "UNPROCESSED":
-    case "ASSIGNED":
-      break;
-    case "SCHOOL_BASE":
-      if (!dto.schoolName || !(dto.studentName || dto.studentId || (dto.role === "student" && dto.name))) {
-        throw new BadRequestException("School base requires the school and the student's name or ID");
-      }
-      break;
-    case "IN_PROGRESS":
-      if (!hasWorkingQualification({ ...dto, inquiryRequest: dto.request }) || !dto.nextAction) {
-        throw new BadRequestException("In-progress deals require confirmed family interest, a request, qualification and the next action");
-      }
-      break;
-    default:
-      throw new BadRequestException("Create the deal in an earlier stage and record the event required for this stage");
-  }
-  if (dto.nextAction && stage !== "IN_PROGRESS") throw new BadRequestException("An initial next action is supported only in IN_PROGRESS");
-  return stage;
-}
+import { assertSalesStageFields, recordSalesStageChange } from "../domain/sales-stage-transition";
+import { defaultDealName } from "../domain/sales-lead-display";
 
 /** Creates manual leads and stores versioned calculator answers separately from common lead fields. */
 @Injectable()
@@ -48,13 +26,30 @@ export class ManualLeadV2Service {
     private readonly sales: SalesLeadRepository,
   ) {}
 
+  /** The Lead sequence is shared with every inbound source. Repeated form-open requests reuse the same reservation. */
+  reserveNumber(managerId: number, requestId: string) {
+    return leadTransaction(this.prisma, async tx => {
+      const key = { managerId, requestId: requestId.toLowerCase() };
+      const existing = await tx.salesLeadNumberReservation.findUnique({ where: { managerId_requestId: key } });
+      if (existing) return { id: existing.id, dealName: defaultDealName(existing.id) };
+      const [{ id }] = await tx.$queryRaw<{ id: number }[]>`SELECT nextval(pg_get_serial_sequence('"Lead"', 'id'))::int AS id`;
+      await tx.salesLeadNumberReservation.create({ data: { id, ...key } });
+      return { id, dealName: defaultDealName(id) };
+    });
+  }
+
   /** Creates a deal or records a repeat inquiry on the existing sale. */
   async create(managerId: number, dto: CreateManualLeadV2Dto) {
     const phoneNumber = dto.phone == null ? undefined : normalizePhoneNumber(dto.phone);
     const email = dto.email?.trim().toLowerCase();
     if (phoneNumber === null || (!phoneNumber && !email)) throw new BadRequestException("Provide a valid phone or email");
-    const stage = initialStage(dto);
-    const isSchoolLead = stage === "SCHOOL_BASE";
+    const stage = dto.salesStage ?? "UNPROCESSED";
+    const isSchoolLead = dto.inquiryType === "SCHOOL_BASE" || (dto.inquiryType === undefined && stage === "SCHOOL_BASE");
+    if (isSchoolLead && (!dto.schoolName || !(dto.studentName || dto.studentId || (dto.role === "student" && dto.name)))) {
+      throw new BadRequestException("School base requires the school and the student's name or ID");
+    }
+    if (dto.nextAction && stage === "CLOSED_LOST") throw new BadRequestException("An archived deal cannot have an initial action");
+    const consultationDate = dto.consultationDate ? new Date(dto.consultationDate) : null;
     if (dto.source && (dto.source === LEAD_SOURCE.SCHOOL_BASE) !== isSchoolLead)
       throw new BadRequestException("The school-base source and SCHOOL_BASE stage must be used together");
     const sourceCode = dto.source ?? (isSchoolLead ? LEAD_SOURCE.SCHOOL_BASE : LEAD_SOURCE.OFFICE_MANUAL);
@@ -97,12 +92,21 @@ export class ManualLeadV2Service {
       if (dto.targetCountryIds?.length && (await tx.country.count({ where: { id: { in: dto.targetCountryIds } } })) !== dto.targetCountryIds.length) {
         throw new BadRequestException("Unknown country IDs");
       }
-      if (stage !== "UNPROCESSED") {
-        const canAssign = await tx.user.findFirst({
-          where: { id: managerId, deletedAt: null, role: { code: SALES_MANAGER_ROLE, deletedAt: null, permissions: { some: { code: LEAD_PERMISSION.ACCEPT, deletedAt: null } } } },
-          select: { id: true },
-        });
-        if (!canAssign) throw new ForbiddenException("Lead assignment permission required");
+      const canAssign = await tx.user.findFirst({
+        where: { id: managerId, deletedAt: null, role: { code: SALES_MANAGER_ROLE, deletedAt: null, permissions: { some: { code: LEAD_PERMISSION.ACCEPT, deletedAt: null } } } },
+        select: { id: true },
+      });
+      if (!canAssign) throw new ForbiddenException("Lead assignment permission required");
+
+      const reservationId = dto.reservedLeadId ?? undefined;
+      if (reservationId !== undefined) {
+        const reservation = await tx.salesLeadNumberReservation.findFirst({ where: { id: reservationId, managerId } });
+        if (!reservation) throw new ConflictException("Invalid deal number reservation");
+        if (reservation.consumedLeadId !== null) {
+          const existing = await tx.lead.findFirst({ where: { id: reservation.consumedLeadId, deletedAt: null }, select: { id: true, assignedSalesManagerId: true } });
+          if (!existing) throw new ConflictException("This deal number has already been used");
+          return { lead: existing, created: false as const };
+        }
       }
       const { studentId, admissionYear, serviceCode } = dto;
       const student = studentId
@@ -126,17 +130,21 @@ export class ManualLeadV2Service {
           await tx.leadActivity.create({
             data: { leadId: existing.id, actorUserId: managerId, type: LEAD_ACTIVITY.REPEAT_INQUIRY, metadata: { submissionId: submission.id } },
           });
+          if (reservationId !== undefined) await tx.salesLeadNumberReservation.update({ where: { id: reservationId }, data: { consumedLeadId: existing.id } });
           return { lead: existing, created: false as const };
         }
       }
 
-      const assignedAt = stage === "UNPROCESSED" ? null : new Date();
+      const assignedAt = new Date();
       const lead = await this.repo.createLeadWithSubmission(
         {
           ...params,
           workflow: {
+            id: reservationId,
             salesStage: stage,
-            assignedSalesManagerId: assignedAt ? managerId : null,
+            consultationDate,
+            ...(stage === "CLOSED_LOST" ? { status: "REJECTED" as const, rejectedAt: assignedAt } : {}),
+            assignedSalesManagerId: managerId,
             acceptedAt: assignedAt,
             studentId,
             admissionYear,
@@ -145,7 +153,7 @@ export class ManualLeadV2Service {
             schoolName: dto.schoolName,
             inquiryType: dto.inquiryType ?? (isSchoolLead ? "SCHOOL_BASE" : "INBOUND"),
             contactChannel: dto.contactChannel,
-            dealName: dto.dealName,
+            dealName: reservationId !== undefined && dto.dealName === defaultDealName(reservationId) ? null : dto.dealName,
             cityOverride: dto.city,
             gradeOverride: dto.grade,
             targetCountriesOverride: dto.targetCountryIds ?? undefined,
@@ -163,20 +171,27 @@ export class ManualLeadV2Service {
         },
         tx,
       );
-      if (assignedAt) {
-        const task = (await isContactRestricted(tx, lead))
-          ? null
-          : action
-            ? await tx.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, contactTask: true, ...action } })
-            : await assignFirstContactTask(tx, lead.id, managerId, assignedAt);
-        const activity = await tx.leadActivity.create({
-          data: { leadId: lead.id, actorUserId: managerId, type: LEAD_ACTIVITY.ACCEPTED, metadata: { salesStage: stage, taskId: task?.id ?? null } },
-          select: { id: true },
-        });
-        await recordInitialAssignment(tx, lead.id, managerId, activity.id, assignedAt);
+      const card = await this.sales.findCreatedDetail(lead.id, managerId, tx);
+      if (stage !== "UNPROCESSED" && stage !== "ASSIGNED") {
+        assertSalesStageFields(card, stage, undefined, consultationDate);
       }
-      const card = assignedAt ? await this.sales.findCreatedDetail(lead.id, managerId, tx) : lead;
-      return { lead: card, created: true as const };
+      const restricted = await isContactRestricted(tx, lead);
+      const task = !restricted && action ? await tx.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, contactTask: true, ...action } }) : null;
+      const dueAt = !restricted && !action && stage !== "CLOSED_LOST" ? await firstContactDueAt(tx, managerId, assignedAt) : null;
+      const activity = await tx.leadActivity.create({
+        data: {
+          leadId: lead.id,
+          actorUserId: managerId,
+          type: LEAD_ACTIVITY.ACCEPTED,
+          metadata: { managerId, salesStage: stage, taskId: task?.id ?? null, firstContactDueAt: dueAt?.toISOString() ?? null },
+        },
+        select: { id: true },
+      });
+      if (stage === "CLOSED_LOST") await tx.leadActivity.create({ data: { leadId: lead.id, actorUserId: managerId, type: LEAD_ACTIVITY.REJECTED, metadata: { reason: null } } });
+      if (stage !== "UNPROCESSED") await recordSalesStageChange(tx, { id: lead.id, salesStage: "UNPROCESSED" }, managerId, stage, undefined, { manual: true });
+      await recordInitialAssignment(tx, lead.id, managerId, activity.id, assignedAt);
+      if (reservationId !== undefined) await tx.salesLeadNumberReservation.update({ where: { id: reservationId }, data: { consumedLeadId: lead.id } });
+      return { lead: task ? await this.sales.findCreatedDetail(lead.id, managerId, tx) : card, created: true as const };
     });
     if (result.lead.assignedSalesManagerId) {
       this.realtime.emitLeadUpdated(result.lead.assignedSalesManagerId, { id: result.lead.id });

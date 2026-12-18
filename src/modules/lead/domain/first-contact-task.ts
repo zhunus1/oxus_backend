@@ -8,11 +8,7 @@ export function firstContactTaskData(leadId: number, managerId: number, dueAt: D
   return { leadId, assigneeId: managerId, title, automationKey: FIRST_CONTACT_TASK, dueAt };
 }
 
-export async function assignFirstContactTask(tx: Prisma.TransactionClient, leadId: number, managerId: number, assignedAt: Date) {
+export async function firstContactDueAt(tx: Prisma.TransactionClient, managerId: number, assignedAt: Date) {
   const calendar = await loadStaffCalendar(tx, managerId, "SALES_MANAGER", { gte: salesWorkDate(assignedAt) });
-  return tx.leadTask.upsert({
-    where: { leadId_automationKey: { leadId, automationKey: FIRST_CONTACT_TASK } },
-    create: firstContactTaskData(leadId, managerId, firstContactDeadline(assignedAt, calendar)),
-    update: { assigneeId: managerId },
-  });
+  return firstContactDeadline(assignedAt, calendar);
 }

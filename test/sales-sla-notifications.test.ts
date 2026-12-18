@@ -140,7 +140,11 @@ test("Sales SLA: initial deal assignment persists and a task completed before it
   assert.equal(await repo.accept(pool.id, otherManagerId), null);
   const delivery = await prisma.notificationLog.findFirstOrThrow({ where: { leadId: pool.id, type: "LEAD_RESPONSIBLE_ASSIGNED" } });
   assert.equal(delivery.userId, managerId);
-  const task = await prisma.leadTask.findFirstOrThrow({ where: { leadId: pool.id } });
+  assert.equal(await prisma.leadTask.count({ where: { leadId: pool.id } }), 0);
+  const accepted = await prisma.leadActivity.findFirstOrThrow({ where: { leadId: pool.id, type: "LEAD_ACCEPTED" } });
+  const dueAt = new Date((accepted.metadata as { firstContactDueAt: string }).firstContactDueAt);
+  assert(dueAt > new Date());
+  const task = await prisma.leadTask.create({ data: { leadId: pool.id, assigneeId: managerId, title: "Explicit action", dueAt, automationKey: "FIRST_CONTACT" } });
   const reminders = await prisma.notificationLog.findMany({ where: { taskId: task.id } });
   assert.equal(reminders.length, 2);
   await prisma.leadTask.update({ where: { id: task.id }, data: { completedAt: new Date() } });

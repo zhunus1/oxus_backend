@@ -340,7 +340,7 @@ test("foreign managers, the common pool and ID substitution cannot read, publish
   const comment = (await attach(post(lead.id, "Private")).expect(201)).body,
     attachment = comment.metadata.attachments[0];
   await post(lead.id, "Denied", randomUUID(), other).expect(404);
-  await history(lead.id, other).expect(404);
+  assert(!(await history(lead.id, other).expect(200)).body.data.some((e: any) => e.activityId === comment.id));
   await pin(lead.id, comment.id, true, other).expect(404);
   await pin(foreign.id, comment.id, true).expect(404);
   await download(lead.id, comment.id, attachment.id, other).expect(404);
@@ -368,7 +368,7 @@ test("reassignment revokes the former owner's attachment access and preserves th
   const lead = await newLead(),
     comment = (await attach(post(lead.id, "Before transfer")).expect(201)).body;
   await api(director, "patch", `/sales/leads/${lead.id}/responsible`).send({ requestId: randomUUID(), expectedManagerId: manager, managerId: other }).expect(200);
-  await history(lead.id).expect(404);
+  assert(!(await history(lead.id).expect(200)).body.data.some((e: any) => e.activityId === comment.id));
   await download(lead.id, comment.id, comment.metadata.attachments[0].id).expect(404);
   const transferred = (await history(lead.id, other).expect(200)).body.data.find((row: any) => row.activityId === comment.id);
   assert.equal(transferred.actor.id, manager);

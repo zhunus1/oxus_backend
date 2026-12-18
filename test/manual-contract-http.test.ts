@@ -1174,6 +1174,33 @@ test("Sales Director assigns a preparer and only the current assignee can prepar
   await http(director.id, "put", assignment).send({ preparerId: preparer.id }).expect(409);
 });
 
+test("Manual placement in prepayment does not create or imply a financial receipt", async () => {
+  const manager = (await user("SALES_MANAGER")).id;
+  const country = await prisma.country.findFirstOrThrow();
+  const lead = await prisma.lead.create({
+    data: {
+      assignedSalesManagerId: manager,
+      salesStage: "ASSIGNED",
+      studentName: "Ученик",
+      firstName: "Имя",
+      lastName: "Фамилия",
+      phoneNumber: "+77005551234",
+      targetCountriesOverride: [country.id],
+      cityOverride: "Алматы",
+      studyAbroadPlan: "PREPARING",
+      inquiryType: "INBOUND",
+      originalSourceText: "Офис",
+    },
+  });
+  const sales = new SalesLeadRepository(prisma);
+  const moved = await sales.changeStage(lead.id, manager, { salesStage: "PREPAYMENT_RECEIVED" });
+  assert.equal(moved.lead.salesStage, "PREPAYMENT_RECEIVED");
+  const payments = (await http(manager, "get", `/sales/leads/${lead.id}/payments`).expect(200)).body;
+  assert.equal(payments.financial, null);
+  assert.equal(payments.reviewRequired, null);
+  assert.equal(await prisma.leadPaymentReceipt.count({ where: { leadId: lead.id } }), 0);
+});
+
 test("a private draft file must be reviewed by the owning manager before the company director can sign", async () => {
   const f = await fixture();
   await prisma.lead.update({ where: { id: f.lead.id }, data: { assignedSalesManagerId: manager } });
@@ -1229,7 +1256,20 @@ test("a private draft file must be reviewed by the owning manager before the com
   await review(second.id, "APPROVED").expect(200);
 
   const sales = new SalesLeadRepository(prisma);
-  await sales.changeStage(f.lead.id, manager, { salesStage: "CONSULTATION_COMPLETED", reason: "Семья пересмотрела предложение" });
+  const country = await prisma.country.findFirstOrThrow();
+  await sales.updateDetails(f.lead.id, manager, {
+    studentName: "Ученик",
+    city: "Алматы",
+    targetCountryIds: [country.id],
+    firstName: "Имя",
+    lastName: "Фамилия",
+    phone: "+77770010020",
+    studyAbroadPlan: "PREPARING",
+    inquiryType: "INBOUND",
+    source: "phone-call",
+    originalSourceText: "Офис",
+  });
+  await sales.changeStage(f.lead.id, manager, { salesStage: "CONSULTATION_COMPLETED" });
   const next = new Date(Date.now() + 3600_000);
   await assert.rejects(
     sales.acceptOffer(f.lead.id, manager, { packageName: "Сопровождение", amount: 750000, currency: "KZT", nextStep: "Обновить договор" }, next),

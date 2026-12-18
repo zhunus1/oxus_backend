@@ -150,12 +150,9 @@ test("legacy expert list contains only assigned leads and contact toggle enforce
     .expect(({ body }) => assert.equal(body.isContacted, true));
 });
 
-test("legacy manager reads and updates owned leads while retaining the phone response field", async () => {
+test("legacy manager reads assigned leads and updates owned leads while retaining the phone response field", async () => {
   const rows = (await http(manager, "get", "/leads").expect(200)).body;
-  assert.deepEqual(
-    rows.map((row: { id: number }) => row.id),
-    [ownId],
-  );
+  assert.deepEqual(new Set(rows.map((row: { id: number }) => row.id)), new Set([ownId, otherId, expertId]));
   assert.equal(rows[0].phone, "+77001234567");
   await http(manager, "patch", `/leads/${ownId}/contact`)
     .expect(200)
@@ -219,15 +216,20 @@ for (const role of ["SALES_DIRECTOR", "COMPANY_DIRECTOR"] as const) {
     await http(actor, "post", `/sales/leads/${otherId}/tasks`).send({ title: "Unauthorized", dueAt: new Date().toISOString() }).expect(403);
   });
 }
-test("manager list/detail isolation and anonymized pool preview are preserved", async () => {
+test("manager lists and opens assigned deals across owners and sees anonymized pool previews", async () => {
   const page = (await http(manager, "get", "/sales/leads").expect(200)).body;
   assert(page.data.some((row: { id: number }) => row.id === ownId));
-  assert(!page.data.some((row: { id: number }) => row.id === otherId));
+  assert.equal(page.data.find((row: { id: number }) => row.id === otherId).nextTask.title, "Manager next action");
   const preview = page.data.find((row: { id: number }) => row.id === poolId);
   assert(preview);
   assert.equal(preview.phoneNumber, undefined);
   await http(manager, "get", `/sales/leads/${ownId}`).expect(200);
-  await http(manager, "get", `/sales/leads/${otherId}`).expect(404);
+  const card = (await http(manager, "get", `/sales/leads/${otherId}`).expect(200)).body;
+  assert.equal(card.assignedSalesManagerId, otherManager);
+  assert.deepEqual(
+    card.tasks.map((task: { title: string }) => task.title),
+    ["Manager next action"],
+  );
   await http(expert, "get", "/sales/leads").expect(403);
   await http(admin, "get", "/sales/leads").expect(403);
 });
@@ -310,13 +312,13 @@ for (const role of ["SALES_MANAGER", "EXPERT", "SALES_DIRECTOR"] as const) {
   });
 }
 
-test("reassignment revokes the previous manager's legacy and modern access", async () => {
+test("reassignment transfers editing rights while both managers retain read access", async () => {
   try {
     await db.lead.update({ where: { id: ownId }, data: { assignedSalesManagerId: otherManager } });
     const rows = (await http(manager, "get", "/leads").expect(200)).body;
-    assert(!rows.some((row: { id: number }) => row.id === ownId));
+    assert(rows.some((row: { id: number }) => row.id === ownId));
     await http(manager, "patch", `/leads/${ownId}/contact`).expect(404);
-    await http(manager, "get", `/sales/leads/${ownId}`).expect(404);
+    await http(manager, "get", `/sales/leads/${ownId}`).expect(200);
     await http(otherManager, "get", `/sales/leads/${ownId}`).expect(200);
     const current = (await http(otherManager, "get", "/leads").expect(200)).body;
     assert(current.some((row: { id: number }) => row.id === ownId));
