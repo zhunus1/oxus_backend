@@ -10,6 +10,7 @@ import { Client } from "pg";
 import { localTestDatabaseUrl, testChildEnvironment, runCommand, withDisposableDatabase } from "./runner-utils.mjs";
 
 const migration = "20261208180000_sales_kcell_calls";
+const salesLeadColumns = ["consultationDate", "legacyPrepaymentMarker"];
 const designColumns: Record<string, string[]> = {
   Lead: ["dealName", "studyAbroadPlan", "originalSourceText", "sourceDetails", "utmTags", "sourceId"],
   LeadTask: ["requestId", "reminderOffsets"],
@@ -105,7 +106,7 @@ for (const baseline of ["pre-kcell", "pre-design"] as const) {
             status: "CALL_SCHEDULED",
             updatedAt: at,
           });
-          await insert("Lead", { phone_number: "+77000000002", salesStage: null, originSourceId: source, deletedAt: at, updatedAt: at });
+          const deleted = await insert("Lead", { phone_number: "+77000000002", salesStage: null, originSourceId: source, deletedAt: at, updatedAt: at });
           await insert("LeadSubmission", {
             leadId: paid.id,
             sourceId: source,
@@ -202,31 +203,48 @@ for (const baseline of ["pre-kcell", "pre-design"] as const) {
             `INSERT INTO "LeadSource" (code,name,"isActive","updatedAt") VALUES ('instagram','Historical custom name',false,$1) ON CONFLICT(code) DO UPDATE SET name='Historical custom name',"isActive"=false`,
             [at],
           );
-          const tables = (await db.query(`SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename<>'_prisma_migrations' ORDER BY tablename`)).rows.map(
-            row => row.tablename as string,
-          );
-          const snapshot = async () => {
+          const listTables = async () =>
+            (await db.query(`SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename<>'_prisma_migrations' ORDER BY tablename`)).rows.map(
+              row => row.tablename as string,
+            );
+          const tables = await listTables();
+          const snapshot = async (snapshotTables: string[], historical = false) => {
             const result: Record<string, string[]> = {};
-            for (const table of tables) {
-              const rows = (
-                await db.query(`SELECT (to_jsonb(t) - $1::text[])::text AS content FROM "${table}" t ORDER BY 1`, [baseline === "pre-design" ? (designColumns[table] ?? []) : []])
-              ).rows;
+            for (const table of snapshotTables) {
+              const excluded = historical ? [...(baseline === "pre-design" ? (designColumns[table] ?? []) : []), ...(table === "Lead" ? salesLeadColumns : [])] : [];
+              const rows = (await db.query(`SELECT (to_jsonb(t) - $1::text[])::text AS content FROM "${table}" t ORDER BY 1`, [excluded])).rows;
               result[table] = rows.map(row => row.content as string);
             }
             return result;
           };
-          const before = await snapshot();
+          const before = await snapshot(tables, true);
+          const grant = await db.query(
+            `SELECT jsonb_build_object('A', p.id, 'B', r.id)::text AS content
+             FROM "Permission" p CROSS JOIN "Role" r
+             WHERE p.code='SALES_LEADS_REASSIGN' AND r.code='SALES_MANAGER'`,
+          );
+          assert.equal(grant.rows.length, 1);
+          const reassignmentGrant = grant.rows[0].content as string;
+          assert(!before._PermissionToRole.includes(reassignmentGrant));
           for (const name of pending) await cp(join(migrations, name), join(directory, "migrations", name), { recursive: true });
           migrate();
-          const after = await snapshot();
+          const after = await snapshot(tables, true);
+          assert.equal(after._PermissionToRole.filter(row => row === reassignmentGrant).length, 1, "Only the agreed reassignment grant is added");
+          const historicalAfter = { ...after, _PermissionToRole: after._PermissionToRole.filter(row => row !== reassignmentGrant) };
           for (const table of tables) {
             if (table === "LeadSource")
               assert(
-                before[table].every(row => after[table].includes(row)),
+                before[table].every(row => historicalAfter[table].includes(row)),
                 "Existing source IDs and content must survive catalog additions",
               );
-            else assert.deepEqual(after[table], before[table], `${table}: historical content and IDs`);
+            else assert.deepEqual(historicalAfter[table], before[table], `${table}: historical content and IDs`);
           }
+          assert.deepEqual((await db.query(`SELECT id, "consultationDate", "legacyPrepaymentMarker" FROM "Lead" ORDER BY id`)).rows, [
+            { id: paid.id, consultationDate: null, legacyPrepaymentMarker: true },
+            { id: booked.id, consultationDate: null, legacyPrepaymentMarker: false },
+            { id: deleted.id, consultationDate: null, legacyPrepaymentMarker: false },
+          ]);
+          assert.equal((await db.query(`SELECT count(*)::int AS n FROM "SalesLeadNumberReservation"`)).rows[0].n, 0);
           assert.equal((await db.query(`SELECT count(*)::int AS n FROM "SalesPhoneCall"`)).rows[0].n, 0);
           const activities = (await db.query(`SELECT * FROM "LeadActivity" ORDER BY id`)).rows;
           const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -238,11 +256,16 @@ for (const baseline of ["pre-kcell", "pre-design"] as const) {
               tablesChecked: tables.length,
               activitiesChecked: activities.length,
               historicalSha256Before: digest(unchanged.map(table => before[table])),
-              historicalSha256After: digest(unchanged.map(table => after[table])),
+              historicalSha256After: digest(unchanged.map(table => historicalAfter[table])),
             }),
           );
+          const fresh = await insert("Lead", { salesStage: "PREPAYMENT_RECEIVED", originSourceId: source, updatedAt: at });
+          assert.equal(fresh.consultationDate, null);
+          assert.equal(fresh.legacyPrepaymentMarker, false);
+          await db.query(`UPDATE "Lead" SET "consultationDate"=$1 WHERE id=$2`, [future, booked.id]);
+          const fullAfter = await snapshot(await listTables());
           migrate(); // Deployment replay must be a no-op.
-          assert.deepEqual(await snapshot(), after);
+          assert.deepEqual(await snapshot(await listTables()), fullAfter);
           const count = (await readdir(migrations, { withFileTypes: true })).filter(entry => entry.isDirectory()).length;
           assert.equal((await db.query(`SELECT count(*)::int AS count FROM "_prisma_migrations" WHERE finished_at IS NOT NULL`)).rows[0].count, count);
           runCommand(
