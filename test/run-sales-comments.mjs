@@ -10,7 +10,7 @@ const owner = randomUUID(),
   image = "oxus-student-documents-minio-test:2025-10-15";
 const suites = process.argv.slice(2);
 assert(
-  suites.length && suites.every(path => /^test\/(?:sales-comments-http|student-document-storage|document-private-api|document-staff-api)\.test\.ts$/.test(path)),
+  suites.length && suites.every(path => /^test\/(?:crm-tasks-http|sales-comments-http|student-document-storage|document-private-api|document-staff-api)\.test\.ts$/.test(path)),
   "Choose an allowed storage suite",
 );
 const docker = args => {

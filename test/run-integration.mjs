@@ -60,7 +60,8 @@ await withCleanup(
       });
     }
     console.log("\nIntegration suite: sales-comments-http.test.ts (real MinIO)");
-    runCommand(["test/run-sales-comments.mjs", "test/sales-comments-http.test.ts"], environment);
+    runCommand(["test/run-sales-comments.mjs", "test/sales-comments-http.test.ts", "test/crm-tasks-http.test.ts"], environment);
+    runCommand(["--import", "tsx", "--test", "--test-concurrency=1", "test/crm-tasks-migration.test.ts"], environment);
     // This suite owns its baseline-before/after database; an outer migrated DB would be redundant.
     console.log("\nIntegration suite: document-schema-migration.test.ts");
     runCommand(["--import", "tsx", "--test", "--test-concurrency=1", "test/document-schema-migration.test.ts"], environment);

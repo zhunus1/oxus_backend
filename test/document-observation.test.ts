@@ -393,7 +393,7 @@ test("no unapproved SQL recovery triggers or indexes are installed", async () =>
   const indexes = (await admin.query("SELECT indexname FROM pg_indexes WHERE tablename IN ('Document','AuditLog') ORDER BY indexname")).rows;
   assert.deepEqual(
     indexes.map(row => row.indexname),
-    ["AuditLog_pkey", "Document_pkey", "Document_studentPortraitId_deletedAt_updatedAt_idx"],
+    ["AuditLog_crm_task_history_idx", "AuditLog_pkey", "Document_pkey", "Document_studentPortraitId_deletedAt_updatedAt_idx"],
   );
 });
 test("bounded observation on 50k documents /120k audits without new indexes", async () => {

@@ -226,6 +226,14 @@ enum LeadExpertCallStatus {
 // 3. БАЗОВЫЕ МОДЕЛИ (ЯДРО)
 // ==========================================
 model User {
+  createdCrmTasks CrmTask[]
+  crmAssignments CrmTaskAssignee[]
+  crmChecklistItems CrmTaskItem[]
+  crmComments CrmTaskComment[]
+  crmReactions CrmTaskReaction[]
+  crmFiles CrmTaskFile[]
+  crmNotifications CrmTaskNotice[]
+
   id Int @id @default(autoincrement())
 
   firstname   String
@@ -2038,4 +2046,151 @@ model SalesPhoneCall {
   updatedAt DateTime @updatedAt
   @@index([leadId, startedAt, id])
   @@index([phoneNumber, startedAt, id])
+}
+
+enum CrmTaskStatus {
+  OPEN
+  IN_PROGRESS
+  IN_REVIEW
+  DONE
+  FAILED
+}
+
+enum CrmTaskPriority {
+  URGENT
+  HIGH
+  NORMAL
+  LOW
+}
+
+model CrmTask {
+  id          Int                @id @default(autoincrement())
+  creatorId   Int
+  creator     User               @relation(fields: [creatorId], references: [id], onDelete: Restrict)
+  parentId    Int?
+  parent      CrmTask?           @relation("CrmChildren", fields: [parentId], references: [id], onDelete: Restrict)
+  children    CrmTask[]          @relation("CrmChildren")
+  title       String
+  description String?
+  status      CrmTaskStatus      @default(OPEN)
+  priority    CrmTaskPriority?
+  startDate   DateTime?          @db.Date
+  startMinute Int?
+  dueDate     DateTime?          @db.Date
+  dueMinute   Int?
+  version     Int                @default(1)
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+  requestId   String?            @db.Uuid
+  requestHash String?
+  assignees   CrmTaskAssignee[]
+  checklists  CrmTaskChecklist[]
+  comments    CrmTaskComment[]
+  files       CrmTaskFile[]
+  notices     CrmTaskNotice[]
+
+  @@unique([creatorId, requestId])
+  @@index([parentId, status, id])
+}
+
+model CrmTaskAssignee {
+  taskId Int
+  task   CrmTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  userId Int
+  user   User    @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@id([taskId, userId])
+}
+
+model CrmTaskChecklist {
+  id     Int           @id @default(autoincrement())
+  title  String
+  taskId Int
+  task   CrmTask       @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  items  CrmTaskItem[]
+
+  @@index([taskId, id])
+}
+
+model CrmTaskItem {
+  id          Int              @id @default(autoincrement())
+  checklistId Int
+  checklist   CrmTaskChecklist @relation(fields: [checklistId], references: [id], onDelete: Cascade)
+  title       String
+  assigneeId  Int?
+  assignee    User?            @relation(fields: [assigneeId], references: [id], onDelete: Restrict)
+  done        Boolean          @default(false)
+
+  @@index([checklistId, id])
+}
+
+model CrmTaskComment {
+  id          Int               @id @default(autoincrement())
+  taskId      Int
+  task        CrmTask           @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  authorId    Int
+  author      User              @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  requestId   String            @db.Uuid
+  requestHash String
+  content     Json
+  giphyId     String?
+  parentId    Int?
+  parent      CrmTaskComment?   @relation("CrmThread", fields: [taskId, parentId], references: [taskId, id], onDelete: Cascade)
+  replies     CrmTaskComment[]  @relation("CrmThread")
+  files       CrmTaskFile[]
+  reactions   CrmTaskReaction[]
+  createdAt   DateTime          @default(now())
+
+  @@unique([taskId, id])
+  @@unique([authorId, requestId])
+  @@index([taskId, parentId, createdAt, id])
+}
+
+model CrmTaskReaction {
+  commentId Int
+  comment   CrmTaskComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  userId    Int
+  user      User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  emoji     String
+
+  @@id([commentId, userId])
+}
+
+model CrmTaskFile {
+  id             String          @id @db.Uuid
+  uploaderId     Int
+  uploader       User            @relation(fields: [uploaderId], references: [id], onDelete: Restrict)
+  requestId      String          @db.Uuid
+  requestHash    String
+  name           String
+  mime           String
+  size           Int
+  state          String
+  context        String
+  intendedTaskId Int?
+  taskId         Int?
+  task           CrmTask?        @relation(fields: [taskId], references: [id], onDelete: Restrict)
+  commentId      Int?
+  comment        CrmTaskComment? @relation(fields: [taskId, commentId], references: [taskId, id], onDelete: Restrict)
+  expiresAt      DateTime?
+  createdAt      DateTime        @default(now())
+
+  @@unique([uploaderId, requestId])
+  @@index([state, expiresAt])
+  @@index([taskId, id])
+  @@index([commentId])
+}
+
+model CrmTaskNotice {
+  publishedAt DateTime?
+  id          Int       @id @default(autoincrement())
+  userId      Int
+  user        User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  taskId      Int
+  task        CrmTask   @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  kind        String
+  commentId   Int?
+  createdAt   DateTime  @default(now())
+
+  @@index([userId, id])
 }

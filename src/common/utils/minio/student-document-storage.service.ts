@@ -27,7 +27,7 @@ export class StudentDocumentStorageService {
 
   constructor(private readonly minio: MinioService) {}
 
-  private get bucket(): string {
+  protected get bucket(): string {
     const base = this.minio.getBucketName();
     const bucket = `${base}-${this.bucketSuffix}`;
     if (!base || bucket.length > 63 || !/^[a-z0-9][a-z0-9.-]*[a-z0-9]$/.test(bucket) || bucket.includes("..")) throw this.failure("configuration");
@@ -46,7 +46,7 @@ export class StudentDocumentStorageService {
       throw new BadRequestException("Invalid document storage key");
   }
 
-  private assertPrivateAcl(acl: Pick<GetBucketAclCommandOutput, "Owner" | "Grants">): void {
+  protected assertPrivateAcl(acl: Pick<GetBucketAclCommandOutput, "Owner" | "Grants">): void {
     // MinIO returns an empty Owner and exactly one canonical FULL_CONTROL grant:
     // its ACL API is a compatibility stub; non-private ACL writes are unsupported.
     // Accept only this exact stub shape, or an explicitly owner-only S3 ACL.

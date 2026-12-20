@@ -39,6 +39,7 @@ import { OrganisationRequestModule } from "./modules/organisation-request/organi
 import { LeadModule } from "./modules/lead/lead.module";
 import { ContractModule } from "./modules/contract/contract.module";
 import { AccountModule } from "./modules/account/account.module";
+import { CrmTasksModule } from "./modules/crm-tasks/crm-tasks.module";
 import { TaskModule } from "./modules/task/task.module";
 import { CollabMeetingModule } from "./modules/collab-meeting/collab-meeting.module";
 import { WazzupModule } from "./modules/wazzup/wazzup.module";
@@ -102,6 +103,7 @@ import { WazzupModule } from "./modules/wazzup/wazzup.module";
     ContractModule,
     AccountModule,
     TaskModule,
+    CrmTasksModule,
     CollabMeetingModule,
     WazzupModule,
   ],

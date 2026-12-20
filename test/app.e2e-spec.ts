@@ -41,6 +41,30 @@ describe("Application (e2e)", () => {
     });
   });
 
+  it("keeps student tasks and CRM tasks independent through their public routes", async () => {
+    const db = app.get(PrismaService);
+    const role = await db.role.upsert({ where: { code: "STUDENT" }, create: { code: "STUDENT", name: "Student" }, update: {} });
+    const student = await db.user.create({ data: { roleId: role.id, firstname: "Student", lastname: "Fixture", password: "unused", email: randomUUID() + "@example.test" } });
+    const assignment = await db.task.create({
+      data: { title: "Homework", description: "Write a summary", type: "TEXT_ANSWER", expertId: student.id, studentId: student.id, deadline: new Date(Date.now() + 86400000) },
+    });
+    const auth = "Bearer " + new JwtService().sign({ sub: student.id }, { secret: process.env.JWT_SECRET, expiresIn: 60 });
+    const http = request(app.getHttpServer());
+    await http.get("/api/v1/crm/tasks/board").set("Authorization", auth).expect(403);
+    const answer = await http
+      .post("/api/v1/tasks/" + assignment.id + "/text")
+      .set("Authorization", auth)
+      .send({ textAnswer: "My summary" })
+      .expect(201);
+    expect(answer.body.status).toBe("COMPLETED");
+    const detail = await http
+      .get("/api/v1/tasks/" + assignment.id)
+      .set("Authorization", auth)
+      .expect(200);
+    expect(detail.body.title).toBe("Homework");
+    expect(await db.crmTask.count({ where: { title: "Homework" } })).toBe(0);
+  });
+
   it("GET / has no starter Hello World endpoint", () => {
     return request(app.getHttpServer()).get("/").expect(404);
   });
