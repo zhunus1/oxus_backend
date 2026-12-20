@@ -1,4 +1,4 @@
-# test publishes an image; manual dispatch deploys to Test; main promotes a tested image.
+# Pushes to test publish and deploy the image. Main promotes a tested image.
 name: CI
 
 on:
@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy_test:
-        description: Deploy to Test after database cutover preparation is approved
+        description: Deploy the successful test build to the Test server
         required: false
         type: boolean
         default: false
@@ -178,7 +178,7 @@ jobs:
   deploy-test:
     name: Deploy to Test server
     needs: docker
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' && inputs.deploy_test
+    if: github.ref == 'refs/heads/test' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.deploy_test))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
