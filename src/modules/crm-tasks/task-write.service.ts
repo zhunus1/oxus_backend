@@ -5,7 +5,7 @@ import { PrismaService } from "src/database/prisma.service";
 import { AuditLogService } from "src/modules/audit-log/service/audit-log.service";
 import { Actor, checkMembers, lockTask, permissions, requireRight } from "./task-access";
 import { bindFiles, TaskDiscussionService } from "./task-discussion.service";
-import { ChildInput, createTask, fingerprint, PatchInput } from "./task-input";
+import { ChildInput, createTask, fingerprint, hasCompletionEdits, PatchInput } from "./task-input";
 import { TaskReadService, unfinished } from "./task-read.service";
 type Tx = Prisma.TransactionClient;
 type Locked = CrmTask & { assignees: { userId: number }[] };
@@ -77,9 +77,16 @@ export class TaskWriteService {
       const saved = await tx.crmTaskChecklist.create({ data: { taskId: task.id, title: list.title, items: { create: list.items } } });
       await this.event(tx, actor, task.id, "checklist.added", { id: saved.id, title: saved.title });
     }
-    for (const item of input.addItems ?? []) {
-      if (!(await tx.crmTaskChecklist.count({ where: { id: item.checklistId, taskId: task.id } }))) throw new BadRequestException("Invalid checklist");
-      if (item.assigneeId) await checkMembers(tx, [item.assigneeId]);
+    const addItems = input.addItems ?? [];
+    if (!addItems.length) return;
+    const checklistIds = [...new Set(addItems.map(item => item.checklistId))];
+    const count = await tx.crmTaskChecklist.count({ where: { id: { in: checklistIds }, taskId: task.id } });
+    if (count !== checklistIds.length) throw new BadRequestException("Invalid checklist");
+    await checkMembers(
+      tx,
+      addItems.flatMap(item => (item.assigneeId ? [item.assigneeId] : [])),
+    );
+    for (const item of addItems) {
       const saved = await tx.crmTaskItem.create({ data: item });
       await this.event(tx, actor, task.id, "item.added", { id: saved.id, title: saved.title });
     }
@@ -128,15 +135,20 @@ export class TaskWriteService {
     }
     return changed;
   }
-  private async complete(tx: Tx, actor: Actor, task: Locked, mode: PatchInput["completion"]) {
+  private async complete(tx: Tx, actor: Actor, task: Locked, input: PatchInput) {
+    if (input.completion === "parent") return;
     const remaining = await unfinished(tx, task.id);
-    if (remaining.total && !mode) throw new ConflictException({ code: "COMPLETION_CHOICE_REQUIRED", version: task.version, ...remaining });
-    if (mode !== "all") return;
+    if (!remaining.total) return;
+    if (!input.completion) {
+      // The transaction will roll back. Only persisted children belong in a confirmation preview.
+      if (hasCompletionEdits(input)) throw new BadRequestException("Save child changes before confirming completion");
+      throw new ConflictException({ code: "COMPLETION_CHOICE_REQUIRED", version: task.version, ...remaining });
+    }
     const childIds = remaining.subtasks.map(t => t.id);
     if (childIds.length) await tx.crmTask.updateMany({ where: { id: { in: childIds } }, data: { status: "DONE", version: { increment: 1 } } });
     if (remaining.items.length) await tx.crmTaskItem.updateMany({ where: { id: { in: remaining.items.map(i => i.id) } }, data: { done: true } });
     for (const child of remaining.subtasks) await this.event(tx, actor, child.id, "status", { from: child.status, to: "DONE", parentId: task.id });
-    if (remaining.total) await this.event(tx, actor, task.id, "elements.completed", { subtasks: childIds, items: remaining.items.map(i => i.id) });
+    await this.event(tx, actor, task.id, "elements.completed", { subtasks: childIds, items: remaining.items.map(i => i.id) });
   }
   async patch(actor: Actor, id: number, input: PatchInput) {
     await this.db.$transaction(
@@ -161,7 +173,7 @@ export class TaskWriteService {
         await this.nested(tx, actor, task, input);
         const itemsChanged = await this.updateItems(tx, actor, task, input.updateItems ?? []);
         await this.attach(tx, actor, id, input.fileIds ?? [], false);
-        if (input.status === "DONE" && task.status !== "DONE") await this.complete(tx, actor, task, input.completion);
+        if (input.status === "DONE" && task.status !== "DONE") await this.complete(tx, actor, task, input);
         const data = fields(input);
         let fieldsChanged = false;
         for (const [key, value] of Object.entries(data)) {

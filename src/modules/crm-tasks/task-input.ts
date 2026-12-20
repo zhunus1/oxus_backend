@@ -58,6 +58,9 @@ export const createTask = child.extend({
   fileIds: fileIds.default([]),
   initialComments: z.array(message).max(50).default([]),
 });
+export function hasCompletionEdits(input: { subtasks?: unknown[]; checklists?: unknown[]; addItems?: unknown[]; updateItems?: unknown[] }) {
+  return Boolean(input.subtasks?.length || input.checklists?.length || input.addItems?.length || input.updateItems?.length);
+}
 export const patchTask = z
   .strictObject(fields)
   .partial()
@@ -82,10 +85,7 @@ export const patchTask = z
       .optional(),
     fileIds: fileIds.optional(),
   })
-  .refine(
-    input => input.completion !== "all" || !(input.subtasks?.length || input.checklists?.length || input.addItems?.length || input.updateItems?.length),
-    "Save child changes before confirming completion",
-  )
+  .refine(input => input.completion !== "all" || !hasCompletionEdits(input), "Save child changes before confirming completion")
   .refine(input => Object.keys(input).some(key => key !== "expectedVersion" && key !== "completion"), "Missing change");
 export type PatchInput = z.infer<typeof patchTask>;
 export type ChildInput = z.infer<typeof child>;

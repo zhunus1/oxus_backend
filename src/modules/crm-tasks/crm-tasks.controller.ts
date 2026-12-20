@@ -93,6 +93,7 @@ export class CrmTasksController {
     return this.read.detail(r.user, id);
   }
   @Patch(":id")
+  @ApiBadRequestResponse({ description: "Invalid patch, or child edits must be saved separately before confirming completion" })
   @bodySchema(patchTask)
   @returns(response.card)
   patch(@Req() r: UserRequest, @integerId() id: number, @Body() b: unknown) {

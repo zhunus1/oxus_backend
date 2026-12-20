@@ -79,13 +79,14 @@ export class TaskReadService {
       : { parentId: null };
     return this.db.$transaction(
       async tx => {
-        const totals = await tx.crmTask.groupBy({ by: ["status"], where: filter, _count: { _all: true } });
+        const totals = await tx.crmTask.groupBy({ by: ["status"], where: { ...filter, status: input.status }, _count: { _all: true } });
         const columns: { status: CrmTaskStatus; total: number; items: Awaited<ReturnType<typeof cards>>; page: number; limit: number }[] = [];
         for (const status of input.status ? [input.status] : Object.values(CrmTaskStatus)) {
+          const total = totals.find(t => t.status === status)?._count._all ?? 0;
           columns.push({
             status,
-            total: totals.find(t => t.status === status)?._count._all ?? 0,
-            items: await cards(tx, { ...filter, status }, input, actor),
+            total,
+            items: windowOf(input).skip < total ? await cards(tx, { ...filter, status }, input, actor) : [],
             page: input.page,
             limit: input.limit,
           });
@@ -96,7 +97,7 @@ export class TaskReadService {
     );
   }
   async detail(actor: Actor, id: number) {
-    const [row] = await cards(this.db, { id }, { page: 1, limit: 1 }, actor);
+    const [row] = await this.db.$transaction(tx => cards(tx, { id }, { page: 1, limit: 1 }, actor), { isolationLevel: "RepeatableRead" });
     if (!row) throw new NotFoundException();
     return row;
   }
@@ -110,11 +111,16 @@ export class TaskReadService {
     return { ...input, total, items };
   }
   async children(actor: Actor, id: number, p: Paging) {
-    await this.exists(id);
-    return cards(this.db, { parentId: id }, p, actor);
+    return this.db.$transaction(
+      async tx => {
+        await this.exists(id, tx);
+        return cards(tx, { parentId: id }, p, actor);
+      },
+      { isolationLevel: "RepeatableRead" },
+    );
   }
-  async exists(id: number) {
-    if (!(await this.db.crmTask.count({ where: { id } }))) throw new NotFoundException();
+  private async exists(id: number, tx: Prisma.TransactionClient = this.db) {
+    if (!(await tx.crmTask.count({ where: { id } }))) throw new NotFoundException();
   }
   async lists(taskId: number, p: Paging) {
     await this.exists(taskId);

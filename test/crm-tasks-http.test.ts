@@ -112,6 +112,7 @@ test("authenticated CRM access, minimal creation, searchable member directory an
   const doc = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle("Tasks").setVersion("1").build());
   assert(doc.paths[base]?.post?.requestBody);
   assert(doc.paths[base + "/{id}/completion"]?.get);
+  assert.match(doc.paths[base + "/{id}"]?.patch?.responses?.["400"]?.["description"] ?? "", /child edits/);
   assert.equal(
     Object.entries(doc.paths)
       .filter(([route]) => route.startsWith(base))
@@ -321,28 +322,22 @@ test("forced DB error rolls back entire cascade, notices and history; stale chil
   assert.equal(await db.crmTaskNotice.count({ where: { taskId: t.id, userId: other } }), 0);
 });
 test("real Socket.IO namespace delivers committed notice to its recipient and no removal event", async () => {
-  const socket = new WebSocket((await app.getUrl()).replace("http:", "ws:") + "/socket.io/?EIO=4&transport=websocket");
-  const frames: string[] = [];
-  socket.addEventListener("message", e => {
-    const line = String(e.data);
-    frames.push(line);
-    if (line.startsWith("0")) socket.send("40/crm-tasks," + JSON.stringify({ token: token(worker) }));
-  });
-  const wait = async (predicate: () => boolean) => {
-    for (let n = 0; n < 250; n++) {
-      if (predicate()) return;
-      await delay(20);
-    }
-    assert.fail("socket event timeout");
-  };
+  const received: number[] = [];
+  const socket = await subscribeToNotices(worker, notice => received.push(notice.taskId));
+  const otherReceived: number[] = [];
+  let otherSocket: WebSocket | undefined;
   try {
-    await wait(() => frames.some(f => f.startsWith("40/crm-tasks,")));
+    otherSocket = await subscribeToNotices(other, notice => otherReceived.push(notice.taskId));
     const t = await task({ assigneeIds: [worker] });
-    await wait(() => frames.some(f => f.includes('"task.notification"') && f.includes('"taskId":' + t.id + ",")));
+    await waitForNotice(() => received.includes(t.id));
+    const marker = await task({ assigneeIds: [other] });
+    await waitForNotice(() => otherReceived.includes(marker.id));
+    assert(!otherReceived.includes(t.id));
     const before = await db.crmTaskNotice.count({ where: { taskId: t.id } });
     assert.equal((await patch(t.id, t.version, { assigneeIds: [] }, author)).status, 200);
     assert.equal(await db.crmTaskNotice.count({ where: { taskId: t.id } }), before);
   } finally {
+    otherSocket?.close();
     socket.close();
   }
 });
@@ -505,10 +500,9 @@ async function subscribeToNotices(userId: number, receive: (notice: { id: number
 test("reconnect restores late commits past a known notice and merges duplicate delivery", async () => {
   const t = await task();
   const deliveries: number[] = [];
-  const seen = new Set<number>();
+  const restored = new Set<number>();
   const receive = (n: { id: number; taskId: number }) => {
     if (n.taskId === t.id) {
-      seen.add(n.id);
       deliveries.push(n.id);
     }
   };
@@ -527,28 +521,28 @@ test("reconnect restores late commits past a known notice and merges duplicate d
       .send({ requestId: randomUUID(), content: [{ type: "mention", userId: worker }] })
       .expect(201);
     const known = (await http(worker, "get", "/notifications?limit=1").expect(200)).body[0].id;
-    seen.add(known);
     assert(known > late);
     const second = await subscribeToNotices(worker, receive);
     try {
       const firstPage = (await http(worker, "get", "/notifications?limit=1")).body;
       assert.equal(firstPage[0].id, known);
       await writer.query("COMMIT");
+      restored.add(firstPage[0].id);
       let before = known;
       for (;;) {
         const records = (await http(worker, "get", "/notifications?limit=1&beforeId=" + before).expect(200)).body;
         if (!records.length) break;
         assert(records[0].id < before);
         before = records[0].id;
-        if (records[0].taskId === t.id) seen.add(before);
+        if (records[0].taskId === t.id) restored.add(before);
       }
-      assert(seen.has(late));
+      assert(restored.has(late), "REST must include the late commit");
       await waitForNotice(() => deliveries.includes(late));
       // Retry the same committed outbox entry as after a lost publication acknowledgement.
       await db.crmTaskNotice.update({ where: { id: late }, data: { publishedAt: null } });
       await waitForNotice(() => deliveries.filter(id => id === late).length >= 2);
       assert.deepEqual(
-        [...seen].sort((a, b) => a - b),
+        [...new Set([...restored, ...deliveries])].sort((a, b) => a - b),
         [late, known],
       );
     } finally {
@@ -596,5 +590,124 @@ test("inactive staff and academic roles stay outside Tasks", async () => {
     await http(user.id, "get", "/board").expect(code === "INACTIVE_TASK_USER" ? 401 : 403);
     const members = await http(author, "get", "/members?q=" + code).expect(200);
     assert(!members.body.items.some(p => p.id === user.id));
+  }
+});
+
+test("detail and children keep the card version and checklist progress on the same snapshot", async () => {
+  const root = await task({ subtasks: [{ title: "Child" }] });
+  const [child] = (await http(admin, "get", "/" + root.id + "/subtasks")).body;
+  const withList = await patch(child.id, child.version, { checklists: [{ title: "List", items: [{ title: "Item" }] }] }, admin);
+  assert.equal(withList.status, 200);
+  const item = (await http(admin, "get", "/" + child.id + "/completion").expect(200)).body.items[0];
+  const actor = { id: admin, roleCode: "ADMIN" };
+  for (const method of ["detail", "children"]) {
+    const before = (await http(admin, "get", "/" + child.id).expect(200)).body;
+    const markDone = before.checklistProgress.done === 0;
+    // Commit through another connection after reading the card, before aggregating its items.
+    const reader = db.$extends({
+      query: {
+        crmTask: {
+          async findMany({ args, query }) {
+            const rows = await query(args);
+            const changed = await patch(child.id, before.version, { updateItems: [{ id: item.id, done: markDone }] }, admin);
+            assert.equal(changed.status, 200);
+            assert.equal(changed.body.version, before.version + 1);
+            return rows;
+          },
+        },
+      },
+    });
+    const service = new (load(modulePath + "task-read.service", "TaskReadService"))(reader);
+    const card = method === "detail" ? await service.detail(actor, child.id) : (await service.children(actor, root.id, { page: 1, limit: 1 }))[0];
+    assert.equal(card.version, before.version);
+    assert.deepEqual(card.checklistProgress, before.checklistProgress);
+    assert.equal((await http(admin, "get", "/" + child.id).expect(200)).body.checklistProgress.done, Number(markDone));
+  }
+});
+
+test("DONE with child edits returns only persisted preview entries or rolls back with 400", async () => {
+  const t = await task(nested());
+  const preview = (await http(worker, "get", "/" + t.id + "/completion").expect(200)).body;
+  for (const change of [
+    { subtasks: [{ title: "Uncommitted" }] },
+    { checklists: [{ title: "New", items: [{ title: "Uncommitted" }] }] },
+    { addItems: [{ checklistId: preview.items[0].checklistId, title: "Uncommitted" }] },
+    { updateItems: [{ id: preview.items[0].id, title: "Uncommitted" }] },
+  ]) {
+    const result = await patch(t.id, t.version, { status: "DONE", ...change });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.subtasks, undefined);
+    assert.equal(result.body.items, undefined);
+    assert.deepEqual((await http(worker, "get", "/" + t.id + "/completion").expect(200)).body, preview);
+  }
+  const warning = await patch(t.id, t.version, { status: "DONE" });
+  assert.equal(warning.status, 409);
+  assert.deepEqual(warning.body, { code: "COMPLETION_CHOICE_REQUIRED", ...preview });
+  const parent = await patch(t.id, t.version, { status: "DONE", completion: "parent", subtasks: [{ title: "Keep open" }] });
+  assert.equal(parent.status, 200);
+  assert.equal((await http(worker, "get", "/" + t.id + "/completion").expect(200)).body.total, preview.total + 1);
+  const empty = await task({ assigneeIds: [worker] });
+  assert.equal((await patch(empty.id, empty.version, { status: "DONE", subtasks: [{ title: "New child" }] })).status, 400);
+  assert.equal((await http(worker, "get", "/" + empty.id + "/completion").expect(200)).body.total, 0);
+  assert.equal((await patch(empty.id, empty.version, { status: "DONE", subtasks: [{ title: "Finished", status: "DONE" }] })).status, 200);
+});
+
+test("board keeps totals and empty columns beyond the last page and when filtering status", async () => {
+  const q = randomUUID();
+  const first = await task({ title: q });
+  const second = await task({ title: q });
+  const path = "/board?q=" + q + "&limit=1";
+  const board = (await http(worker, "get", path + "&page=2").expect(200)).body;
+  assert.deepEqual(
+    board.columns.map(c => c.status),
+    ["OPEN", "IN_PROGRESS", "IN_REVIEW", "DONE", "FAILED"],
+  );
+  assert.deepEqual(
+    board.columns.map(c => c.total),
+    [2, 0, 0, 0, 0],
+  );
+  assert.deepEqual(
+    board.columns.flatMap(c => c.items.map(t => t.id)),
+    [first.id],
+  );
+  const filtered = (await http(worker, "get", path + "&status=OPEN").expect(200)).body.columns;
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].items[0].id, second.id);
+  const beyond = (await http(worker, "get", path + "&page=3&status=OPEN").expect(200)).body.columns;
+  assert.deepEqual(beyond, [{ status: "OPEN", total: 2, items: [], page: 3, limit: 1 }]);
+});
+
+test("addItems validates distinct checklists and staff, preserving item and history order and atomicity", async () => {
+  const t = await task(nested());
+  const lists = (await http(worker, "get", "/" + t.id + "/checklists").expect(200)).body;
+  let version = t.version;
+  for (const count of [1, 20, 100]) {
+    const addItems = Array.from({ length: count }, (_, i) => ({ checklistId: lists[i % 2].id, title: count + "-" + i, assigneeId: i % 2 ? other : worker }));
+    const result = await patch(t.id, version, { addItems });
+    assert.equal(result.status, 200);
+    version = result.body.version;
+    const rows = await db.crmTaskItem.findMany({ where: { checklistId: { in: lists.map(list => list.id) }, title: { startsWith: count + "-" } }, orderBy: { id: "asc" } });
+    assert.deepEqual(
+      rows.map(({ checklistId, title, assigneeId }) => ({ checklistId, title, assigneeId })),
+      addItems,
+    );
+    const history = await db.auditLog.findMany({ where: { entityType: "CrmTask", entityId: t.id, action: "item.added" }, orderBy: { id: "asc" } });
+    assert.deepEqual(
+      history.slice(-count).map(h => h.details),
+      rows.map(({ id, title }) => ({ id, title })),
+    );
+  }
+  const foreign = await task(nested());
+  const [foreignList] = (await http(worker, "get", "/" + foreign.id + "/checklists").expect(200)).body;
+  const item = { checklistId: lists[0].id, title: "Rolled back", assigneeId: worker };
+  const before = (await http(worker, "get", "/" + t.id + "/completion").expect(200)).body;
+  const events = await db.auditLog.count({ where: { entityType: "CrmTask", entityId: t.id } });
+  for (const invalid of [
+    { ...item, checklistId: foreignList.id },
+    { ...item, assigneeId: outsider },
+  ]) {
+    assert.equal((await patch(t.id, version, { addItems: [item, invalid] })).status, 400);
+    assert.deepEqual((await http(worker, "get", "/" + t.id + "/completion").expect(200)).body, before);
+    assert.equal(await db.auditLog.count({ where: { entityType: "CrmTask", entityId: t.id } }), events);
   }
 });
