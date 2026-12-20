@@ -6,6 +6,30 @@ import { Actor, checkMembers, member } from "./task-access";
 import { fileInfo, Paging, windowOf } from "./task-read.service";
 import { MessageInput, fingerprint, id, parse } from "./task-input";
 
+type HistoryEntry = { kind: "comment"; content: Prisma.JsonValue } | { kind: "event"; action: string; details: Prisma.JsonValue };
+
+function referencedIds(entry: HistoryEntry): number[] {
+  if (entry.kind === "event" && entry.action !== "assigned" && entry.action !== "unassigned") return [];
+  const values = entry.kind === "event" ? [entry.details] : entry.content;
+  if (!Array.isArray(values)) return [];
+  const ids = new Set<number>();
+  for (const value of values) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    if (entry.kind === "comment" && value.type !== "mention") continue;
+    const result = id.safeParse(value.userId);
+    if (result.success) ids.add(result.data);
+  }
+  return [...ids];
+}
+
+async function withReferencedUsers<T extends HistoryEntry>(tx: Prisma.TransactionClient, entries: T[]) {
+  const idsByEntry = entries.map(referencedIds);
+  const ids = [...new Set(idsByEntry.flat())];
+  const users = ids.length ? await tx.user.findMany({ where: { id: { in: ids } }, select: { id: true, firstname: true, lastname: true } }) : [];
+  const byId = new Map(users.map(user => [user.id, user]));
+  return entries.map((entry, index) => ({ ...entry, referencedUsers: idsByEntry[index].flatMap(id => byId.get(id) ?? []) }));
+}
+
 export async function bindFiles(tx: Prisma.TransactionClient, actorId: number, taskId: number, ids: string[], commentId: number | null, initial: boolean) {
   if (!ids.length) return;
   const result = await tx.crmTaskFile.updateMany({
@@ -85,12 +109,13 @@ export class TaskDiscussionService {
   async replies(taskId: number, parentId: number, p: Paging) {
     if (!(await this.db.crmTaskComment.count({ where: { id: parentId, taskId, parentId: null } }))) throw new NotFoundException();
     const rows = await this.db.crmTaskComment.findMany({ where: { taskId, parentId }, select: { id: true }, orderBy: { id: "asc" }, ...windowOf(p) });
-    return (
+    const replies = (
       await this.messages(
         this.db,
         rows.map(r => r.id),
       )
     ).sort((a, b) => a.id - b.id);
+    return withReferencedUsers(this.db, replies);
   }
   async timeline(taskId: number, p: { limit: number; before?: string }) {
     let boundary = Prisma.empty;
@@ -126,7 +151,8 @@ export class TaskDiscussionService {
           where: { id: { in: rows.filter(r => r.kind === "event").map(r => r.id) } },
           select: { id: true, action: true, details: true, createdAt: true, user: { select: member } },
         });
-        return { items: rows.map(r => (r.kind === "comment" ? messages.find(m => m.id === r.id) : { kind: "event", ...events.find(e => e.id === r.id) })).reverse(), nextBefore };
+        const entries = rows.map(r => (r.kind === "comment" ? messages.find(m => m.id === r.id)! : { kind: "event" as const, ...events.find(e => e.id === r.id)! })).reverse();
+        return { items: await withReferencedUsers(tx, entries), nextBefore };
       },
       { isolationLevel: "RepeatableRead" },
     );

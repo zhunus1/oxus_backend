@@ -30,6 +30,30 @@ after(async () => {
   await app?.close();
 });
 
+test("CRM Tasks priority is optional on write and required but nullable on every card response", () => {
+  const base = "/crm/tasks";
+  const detail = base + "/{id}";
+  const expected = { type: "string", nullable: true, enum: ["URGENT", "HIGH", "NORMAL", "LOW", null] };
+  for (const op of [operation(base, "post"), operation(detail, "patch")]) {
+    const body = op.requestBody.content["application/json"].schema;
+    for (const input of [body, body.properties.subtasks.items]) {
+      assert.deepEqual(input.properties.priority, expected);
+      assert(!input.required.includes("priority"));
+    }
+  }
+  for (const card of [
+    schema(base, "post", "201"),
+    schema(detail),
+    schema(detail, "patch"),
+    schema(detail + "/claim", "post"),
+    schema(detail + "/subtasks").items,
+    schema(base + "/board").properties.columns.items.properties.items.items,
+  ]) {
+    assert.deepEqual(card.properties.priority, expected);
+    assert(card.required.includes("priority"));
+  }
+});
+
 test("private documents advertise JWT multipart limits and authenticated binary downloads", () => {
   const upload = operation("/documents", "post");
   const replacement = operation("/documents/{id}/new-version", "patch");

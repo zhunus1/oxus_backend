@@ -102,8 +102,10 @@ export class TaskReadService {
     return row;
   }
   async members(input: Paging & { q?: string }) {
-    const q = literalSearch(input.q),
-      where: Prisma.UserWhereInput = { AND: [staff, ...(q ? [{ OR: ["firstname", "lastname", "email"].map(key => ({ [key]: { contains: q, mode: "insensitive" } })) }] : [])] };
+    const q = literalSearch(input.q);
+    const contains = (word: string) => ({ contains: word, mode: "insensitive" as const });
+    const nameWords = q?.split(/\s+/).map(word => ({ OR: [{ firstname: contains(word) }, { lastname: contains(word) }] }));
+    const where: Prisma.UserWhereInput = q ? { AND: [staff, { OR: [{ email: contains(q) }, { AND: nameWords }] }] } : staff;
     const [total, items] = await this.db.$transaction([
       this.db.user.count({ where }),
       this.db.user.findMany({ where, select: member, orderBy: [{ firstname: "asc" }, { id: "asc" }], ...windowOf(input) }),

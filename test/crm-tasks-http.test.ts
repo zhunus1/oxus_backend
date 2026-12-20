@@ -107,6 +107,15 @@ test("authenticated CRM access, minimal creation, searchable member directory an
   assert.equal(t.status, "OPEN");
   assert.equal(t.priority, null);
   assert.deepEqual(t.assignees, []);
+  const explicit = await task({ priority: null });
+  assert.equal(explicit.priority, null);
+  const high = await patch(explicit.id, explicit.version, { priority: "HIGH" }, author);
+  assert.equal(high.status, 200);
+  assert.equal(high.body.priority, "HIGH");
+  const reset = await patch(explicit.id, high.body.version, { priority: null }, author);
+  assert.equal(reset.status, 200);
+  assert.equal(reset.body.priority, null);
+  assert.equal((await http(worker, "get", "/" + explicit.id).expect(200)).body.priority, null);
   await http(worker, "get", "/" + t.id).expect(200);
   await http(worker, "get", "/2147483648").expect(400);
   const doc = SwaggerModule.createDocument(app, new DocumentBuilder().setTitle("Tasks").setVersion("1").build());
@@ -710,4 +719,98 @@ test("addItems validates distinct checklists and staff, preserving item and hist
     assert.deepEqual((await http(worker, "get", "/" + t.id + "/completion").expect(200)).body, before);
     assert.equal(await db.auditLog.count({ where: { entityType: "CrmTask", entityId: t.id } }), events);
   }
+});
+
+test("member search matches name words in either order and treats LIKE characters literally", async () => {
+  const { roleId } = await db.user.findUniqueOrThrow({ where: { id: author } });
+  const createMember = (firstname: string, lastname: string, email: string, deletedAt: Date | null = null) =>
+    db.user.create({ data: { roleId, firstname, lastname, email, deletedAt, password: "unused" } });
+  const first = await createMember("Лейла", "Тестова", "directory.one@example.test");
+  const second = await createMember("Лейла", "Тестова", "directory.two@example.test");
+  await createMember("Лейла", "Тестова", "directory.hidden@example.test", new Date());
+  const latin = await createMember("Lina", "Example%_\\", "literal@example.test");
+  await createMember("Lina", "ExampleXY", "decoy@example.test");
+  async function search(q: string, page = 1) {
+    return (await http(author, "get", "/members").query({ q, page, limit: 1 }).expect(200)).body;
+  }
+  for (const q of ["лейла", "ТЕСТОВА", "  лЕйЛа   тесТова ", "Тестова\tЛейла", "DIRECTORY."]) {
+    const result = await search(q);
+    assert.equal(result.total, 2);
+    assert.deepEqual(
+      result.items.map(u => u.id),
+      [first.id],
+    );
+    assert.deepEqual(
+      (await search(q, 2)).items.map(u => u.id),
+      [second.id],
+    );
+    assert.deepEqual((await search(q, 3)).items, []);
+  }
+  for (const q of ["lina example%_\\", "EXAMPLE%_\\ LINA", "Lina %", "Lina _", "Lina \\", "LITERAL@EXAMPLE.TEST"]) {
+    const result = await search(q);
+    assert.equal(result.total, 1, q);
+    assert.equal(result.items[0].id, latin.id);
+  }
+  assert.equal((await search("Лейла Example")).total, 0);
+});
+
+test("timeline and replies retain scoped display names after CRM access is revoked", async () => {
+  const { roleId } = await db.user.findUniqueOrThrow({ where: { id: worker } });
+  const person = await db.user.create({ data: { roleId, firstname: "Former", lastname: "Colleague", email: "former@example.test", password: "unused" } });
+  const label = { id: person.id, firstname: person.firstname, lastname: person.lastname };
+  const t = await task({ assigneeIds: [person.id] });
+  const comments = "/" + t.id + "/comments";
+  const mention = { type: "mention", userId: person.id };
+  const content = [mention, { type: "text", text: " see also " }, mention];
+  const root = (await http(worker, "post", comments).send({ requestId: randomUUID(), content }).expect(201)).body.id;
+  const reply = (
+    await http(author, "post", comments)
+      .send({ requestId: randomUUID(), content: [mention], parentId: root })
+      .expect(201)
+  ).body.id;
+  assert.equal((await patch(t.id, t.version, { assigneeIds: [] }, author)).status, 200);
+  const external = await db.user.findUniqueOrThrow({ where: { id: outsider } });
+  await db.user.update({ where: { id: person.id }, data: { roleId: external.roleId } });
+  const card = (await http(author, "get", "/" + t.id).expect(200)).body;
+  assert.equal((await http(author, "get", "/members?q=Former").expect(200)).body.total, 0);
+  assert.equal((await patch(t.id, card.version, { assigneeIds: [person.id] }, author)).status, 400);
+  await http(author, "post", comments)
+    .send({ requestId: randomUUID(), content: [mention] })
+    .expect(400);
+  const timeline = "/" + t.id + "/timeline";
+  await http(person.id, "get", timeline).expect(403);
+  const firstPage = (await http(other, "get", timeline).query({ limit: 1 }).expect(200)).body;
+  const entries = [...firstPage.items];
+  let before = firstPage.nextBefore;
+  while (before) {
+    const page = (await http(other, "get", timeline).query({ limit: 1, before }).expect(200)).body;
+    entries.push(...page.items);
+    before = page.nextBefore;
+  }
+  assert.equal(entries.length, 4);
+  for (const action of ["assigned", "unassigned"]) {
+    const event = entries.find(e => e.action === action);
+    assert.equal(event.details.userId, person.id);
+    assert.equal(event.user.id, author);
+    assert.deepEqual(event.referencedUsers, [label]);
+  }
+  assert.deepEqual(entries.find(e => e.action === "created").referencedUsers, []);
+  const message = entries.find(e => e.kind === "comment");
+  assert.equal(message.id, root);
+  assert.deepEqual(message.content, content);
+  assert.deepEqual(message.referencedUsers, [label]);
+  const replies = comments + "/" + root + "/replies";
+  assert.deepEqual((await http(other, "get", replies).expect(200)).body[0].referencedUsers, [label]);
+  const mixed = (await http(other, "get", timeline).expect(200)).body.items;
+  assert.deepEqual(mixed, entries.reverse());
+  // Older JSON can refer to a user row that no longer exists.
+  const missing = { type: "mention", userId: 2147483647 };
+  await db.crmTaskComment.update({ where: { id: reply }, data: { content: [missing] } });
+  const [orphan] = (await http(other, "get", replies).expect(200)).body;
+  assert.deepEqual(orphan.content, [missing]);
+  assert.deepEqual(orphan.referencedUsers, []);
+  await db.auditLog.create({ data: { entityType: "CrmTask", entityId: t.id, action: "assigned", details: { userId: missing.userId }, userId: author } });
+  const [missingTarget] = (await http(other, "get", timeline).query({ limit: 1 }).expect(200)).body.items;
+  assert.equal(missingTarget.details.userId, missing.userId);
+  assert.deepEqual(missingTarget.referencedUsers, []);
 });

@@ -7,6 +7,11 @@ import { CrmTaskPriority, CrmTaskStatus } from "generated/prisma/client";
 type SchemaObject = Extract<Parameters<typeof ApiBody>[0], { schema: unknown }>["schema"];
 
 export const id = z.number().int().positive().max(2147483647);
+// OpenAPI 3.0 also checks enum membership when nullable is true.
+export const priority = z
+  .enum(CrmTaskPriority)
+  .nullable()
+  .meta({ enum: [...Object.values(CrmTaskPriority), null] });
 const title = z.string().trim().min(1).max(500);
 const ids = z
   .array(id)
@@ -24,7 +29,7 @@ const fields = {
   title,
   description: z.string().max(20000).nullable(),
   status: z.enum(CrmTaskStatus),
-  priority: z.enum(CrmTaskPriority).nullable(),
+  priority,
   dates,
   assigneeIds: ids,
 };

@@ -64,7 +64,7 @@ export class CrmTasksController {
   }
   @Get("members")
   @paging()
-  @ApiQuery({ name: "q", required: false })
+  @ApiQuery({ name: "q", required: false, description: "Case-insensitive email substring or name words in any order" })
   @returns(response.members)
   members(@Query() q: unknown) {
     return this.read.members(parse(search, q));

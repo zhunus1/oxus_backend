@@ -1,10 +1,11 @@
 // HTTP response schemas for the frontend; dates are serialized by Nest.
 import { ApiResponse } from "@nestjs/swagger";
-import { CrmTaskPriority, CrmTaskStatus } from "generated/prisma/client";
+import { CrmTaskStatus } from "generated/prisma/client";
 import { z } from "zod";
-import { id } from "./task-input";
+import { id, priority } from "./task-input";
 const instant = z.iso.datetime();
 const person = z.object({ id, firstname: z.string(), lastname: z.string(), email: z.string(), avatarUrl: z.string().nullable() });
+const referencedUsers = z.array(person.pick({ id: true, firstname: true, lastname: true }));
 const status = z.enum(CrmTaskStatus);
 const count = z.number().int().nonnegative();
 const card = z.object({
@@ -15,7 +16,7 @@ const card = z.object({
   title: z.string(),
   description: z.string().nullable(),
   status,
-  priority: z.enum(CrmTaskPriority).nullable(),
+  priority,
   startDate: z.iso.date().nullable(),
   startMinute: count.nullable(),
   dueDate: z.iso.date().nullable(),
@@ -40,13 +41,22 @@ const comment = z.object({
   author: person,
   createdAt: instant,
   content: z.array(segment),
+  referencedUsers,
   giphyId: z.string().nullable(),
   files: z.array(attachment),
   replyCount: count,
   replyAuthors: z.array(person.omit({ email: true }).extend({ parentId: id })),
   reactions: z.array(z.object({ userId: id, emoji: z.string() })),
 });
-const event = z.object({ kind: z.literal("event"), id, action: z.string(), details: z.record(z.string(), z.unknown()).nullable(), createdAt: instant, user: person });
+const event = z.object({
+  kind: z.literal("event"),
+  id,
+  action: z.string(),
+  details: z.record(z.string(), z.unknown()).nullable(),
+  createdAt: instant,
+  user: person,
+  referencedUsers,
+});
 const summary = z.object({ id, title: z.string() });
 export const response = {
   card,
