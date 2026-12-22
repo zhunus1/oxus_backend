@@ -107,7 +107,7 @@ before(async () => {
   process.env.JWT_SECRET = secret;
   await prisma.$connect();
   for (const [code, permissions] of [
-    ["SALES_MANAGER", [LEAD_PERMISSION.MANAGE_OWN, LEAD_PERMISSION.READ_EXPERT_SLOTS]],
+    ["SALES_MANAGER", [LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.MANAGE_OWN, LEAD_PERMISSION.READ_EXPERT_SLOTS]],
     ["EXPERT", [LEAD_PERMISSION.RESPOND_EXPERT_CALL]],
   ] as const) {
     for (const permission of permissions) await prisma.permission.upsert({ where: { code: permission }, create: { code: permission, name: permission }, update: {} });
@@ -274,14 +274,23 @@ test("HTTP: an ordinary callback preserves a confirmed consultation, then explic
   await http(salesId, "post", disposition).send({ outcome: "RESCHEDULED", reason: "Семья попросила другое время" }).expect(200);
   await http(salesId, "post", disposition).send({ outcome: "RESCHEDULED", reason: "Семья попросила другое время" }).expect(200);
   assert.equal(await prisma.leadTask.count({ where: { expertCallId: call.id, automationKey: { endsWith: ":REBOOK" } } }), 1);
+  assert.equal((await http(salesId, "get", sales).expect(200)).body.consultationDate, null);
+  const replacement = v2Booking({ ...booking, startTime: new Date(+new Date(booking.startTime) + 86400_000).toISOString() });
   const preview = (
     await http(salesId, "post", `${v2}/meeting-preview`)
-      .send({ ...v2Booking(booking), replacesCallId: call.id })
+      .send({ ...replacement, replacesCallId: call.id })
       .expect(201)
   ).body;
   const newCall = (await http(salesId, "post", `${v2}/meetings`).send({ invitationId: preview.invitationId }).expect(201)).body;
   assert.notEqual(newCall.id, call.id);
   assert.equal(newCall.replacesCallId, call.id);
+  const timeline = (await http(salesId, "get", `${sales}/activities`).query({ limit: 100 }).expect(200)).body.data;
+  const replaced = timeline.find((e: { type: string; entityId: number }) => e.type === "EXPERT_CALL_REQUESTED" && e.entityId === newCall.id);
+  assert.equal(replaced.actor.id, salesId);
+  assert.equal(replaced.data.previousStartTime, call.startTime);
+  assert.equal(replaced.data.previousEndTime, call.endTime);
+  assert.equal(replaced.data.startTime, newCall.startTime);
+  assert.equal(replaced.data.endTime, newCall.endTime);
   assert.equal((await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } })).outcome, "RESCHEDULED");
   await http(salesId, "post", `${v2}/meeting-preview`)
     .send({ ...v2Booking(booking), replacesCallId: call.id })
@@ -330,8 +339,11 @@ test("HTTP: booking, rescheduling and declining keep only current consultation t
     ],
   );
   const moved = { startTime: new Date(+new Date(booking.startTime) + 86400_000).toISOString(), endTime: new Date(+new Date(booking.endTime) + 86400_000).toISOString() };
+  const firstEvent = events.length;
   await http(salesId, "patch", `${path}/${call.id}`).send(moved).expect(200);
   await http(salesId, "patch", `${path}/${call.id}`).send(moved).expect(200);
+  const refreshes = events.slice(firstEvent).filter(e => e.name === "lead.updated");
+  assert.deepEqual(refreshes, [{ room: [`sales:user:${salesId}`, "sales:all-deals"], name: "lead.updated", payload: { id: lead.id } }]);
   const all = await tasks();
   assert.equal(all.length, 6);
   assert.equal(all.filter(task => task.cancelledAt).length, 3);
@@ -399,6 +411,10 @@ test("HTTP: a short-notice reservation needs the assigned expert before stage ad
   assert.equal(saved.reservedUntil, reservedUntil);
   assert.equal(saved.meetingId, null);
   assert.equal(saved.lead.salesStage, "ASSIGNED");
+  assert.equal(
+    (await http(salesId, "patch", `/sales/leads/${lead.id}/stage`).send({ salesStage: "CONSULTATION_SCHEDULED", consultationDate: saved.startTime }).expect(409)).body.code,
+    "CONSULTATION_BOOKING_REQUIRED",
+  );
   assert.equal((await prisma.leadCallback.findUniqueOrThrow({ where: { id: callback.id } })).status, "SCHEDULED");
   assert.equal(await prisma.leadTask.count({ where: { expertCallId: saved.id } }), 0);
   const competing = (await http(salesId, "get", slotsPath).query(day).expect(200)).body.slots;
@@ -736,4 +752,65 @@ test("HTTP: a missed call or contact restriction retains an existing consultatio
     .expect(201);
   assert.equal(await prisma.leadTask.count({ where: { expertCallId: call.id, automationKey: { endsWith: ":FOLLOW_UP" }, cancelledAt: null } }), 0);
   assert.equal(await prisma.leadTask.count({ where: { expertCallId: call.id, assigneeId: expert.id, automationKey: { endsWith: ":BRIEF" }, cancelledAt: null } }), 1);
+});
+
+test("inactive consultant profiles cannot be selected or confirmed through either booking flow", async () => {
+  const { expert, lead, booking } = await fixture();
+  const path = `/sales/leads/${lead.id}/expert-calls`,
+    v2 = `/sales/v2/leads/${lead.id}`;
+  const preview = (
+    await http(salesId, "post", v2 + "/meeting-preview")
+      .send(v2Booking(booking))
+      .expect(201)
+  ).body;
+  const activate = (isActive: boolean) => prisma.consultantProfile.update({ where: { userId: expert.id }, data: { isActive } });
+  await activate(false);
+  await http(salesId, "post", path).send(booking).expect(404);
+  await http(salesId, "post", v2 + "/meetings")
+    .send({ invitationId: preview.invitationId })
+    .expect(404);
+  await activate(true);
+  const call = (await http(salesId, "post", path).send(booking).expect(201)).body;
+  await activate(false);
+  await http(salesId, "patch", path + "/" + call.id)
+    .send({ startTime: new Date(Date.parse(booking.startTime) + 60000).toISOString() })
+    .expect(404);
+  await http(expert.id, "patch", `/expert/lead-calls/${call.id}/respond`).send({ action: "confirm" }).expect(404);
+  assert.equal((await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } })).status, "REQUESTED");
+});
+
+test("legacy rescheduling rechecks short notice after acquiring the expert lock", async t => {
+  const { lead, booking } = await fixture();
+  const call = await calls.create(salesId, lead.id, booking);
+  const newStart = Date.parse(booking.startTime) + 900000;
+  t.mock.timers.enable({ apis: ["Date"], now: newStart - 4 * 3600000 - 1 });
+  let locked = false;
+  const database = prisma.$extends({
+    query: {
+      $executeRaw: async ({ args, query }) => {
+        const result = await query(args);
+        locked = true;
+        t.mock.timers.tick(2);
+        return result;
+      },
+    },
+  });
+  const service = new LeadExpertCallService(database, realtime);
+  await assert.rejects(service.update(salesId, lead.id, call.id, { startTime: new Date(newStart).toISOString(), endTime: new Date(newStart + 1800000).toISOString() }), {
+    status: 409,
+  });
+  assert(locked);
+  assert.equal((await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } })).startTime.toISOString(), booking.startTime);
+});
+
+test("callback status changes refresh the shared queue without a private lead payload", async () => {
+  const { lead } = await fixture();
+  await prisma.lead.update({ where: { id: lead.id }, data: { salesStage: "UNPROCESSED" } });
+  const firstEvent = events.length;
+  await http(salesId, "post", `/sales/leads/${lead.id}/callbacks`)
+    .send({ requestId: randomUUID(), scheduledFor: new Date(Math.ceil((Date.now() + 86_400_000) / 900_000) * 900_000).toISOString() })
+    .expect(201);
+  const emitted = events.slice(firstEvent);
+  assert(emitted.some(e => e.name === "lead.summary.updated" && e.room.includes("sales:unassigned")));
+  assert(!emitted.some(e => e.name === "lead.updated" && e.room.includes("sales:unassigned")));
 });

@@ -25,7 +25,7 @@ export class ChangeSalesStageDto {
   @MaxLength(2000)
   reason?: string;
 
-  @ApiPropertyOptional({ format: "date-time", description: "Planned consultation date/time for manual stage placement; does not reserve an expert slot." })
+  @ApiPropertyOptional({ format: "date-time", description: "Optional assertion of the existing booking start time. Reserve or reschedule through the booking API." })
   @IsOptional()
   @ConsultationDate()
   consultationDate?: string;

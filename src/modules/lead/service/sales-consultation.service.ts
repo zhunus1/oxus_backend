@@ -94,10 +94,19 @@ export class SalesConsultationService {
       if (original.meetingId) await tx.meeting.update({ where: { id: original.meetingId }, data: { status: "CANCELLED" } });
       await cancelConsultationWork(tx, leadId, [callId], now);
 
-      const { salesStage, needsRebooking } = await this.stageAfterCorrection(tx, lead, now);
+      const { salesStage, needsRebooking, booking } = await this.stageAfterCorrection(tx, lead, now);
       if (salesStage && salesStage !== lead.salesStage) {
-        await tx.lead.update({ where: { id: leadId }, data: { salesStage } });
-        await recordSalesStageChange(tx, lead, actorId, salesStage, reason, { callId, outcome: decision.outcome });
+        await tx.lead.update({ where: { id: leadId }, data: { salesStage, consultationDate: booking?.startTime ?? null } });
+        await recordSalesStageChange(
+          tx,
+          lead,
+          actorId,
+          salesStage,
+          reason,
+          booking
+            ? { callId: booking.id, consultationDate: booking.startTime.toISOString(), correctedCallId: callId, outcome: decision.outcome }
+            : { callId, outcome: decision.outcome },
+        );
       }
       if (needsRebooking && lead.assignedSalesManagerId && !lead.contractId && !["CONTRACT_PENDING", "CONVERTED", "REJECTED"].includes(lead.status))
         await scheduleConsultationRebooking(
@@ -147,8 +156,8 @@ export class SalesConsultationService {
     if (lead.salesStage !== "CONSULTATION_COMPLETED" || (await tx.leadExpertCall.findFirst({ where: { ...where, ...completedCalls(now) }, select: { id: true } }))) {
       return { salesStage: lead.salesStage, needsRebooking: false };
     }
-    const booking = await tx.leadExpertCall.findFirst({ where: { ...where, ...scheduledCalls }, select: { id: true } });
-    if (booking) return { salesStage: "CONSULTATION_SCHEDULED" as const, needsRebooking: false };
+    const booking = await tx.leadExpertCall.findFirst({ where: { ...where, ...scheduledCalls, startTime: { gt: now } }, select: { id: true, startTime: true } });
+    if (booking) return { salesStage: "CONSULTATION_SCHEDULED" as const, needsRebooking: false, booking };
     return { salesStage: preConsultationStage(lead), needsRebooking: true };
   }
 

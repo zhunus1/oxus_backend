@@ -26,7 +26,19 @@ const SalesCommentService = load("modules/lead/service/sales-comment.service", "
 const JwtAuthGuard = load("modules/admin/auth/rbac/auth.guard", "JwtAuthGuard");
 const RolesGuard = load("modules/admin/auth/rbac/roles.guard", "RolesGuard");
 const db: Database = new PrismaService();
-const repo = new SalesLeadRepository(db);
+let revisionReads = 0;
+const repo = new SalesLeadRepository(
+  db.$extends({
+    query: {
+      leadActivity: {
+        async findMany({ args, query }) {
+          if (args.where?.type === "EXPERT_CALL_UPDATED") revisionReads++;
+          return query(args);
+        },
+      },
+    },
+  }),
+);
 const secret = randomUUID(),
   jwt = new JwtService(),
   oldSecret = process.env.JWT_SECRET;
@@ -208,7 +220,12 @@ test("scheduled callbacks and consultations are not completed calls, while actua
       questionnaire: { private: "not-a-timeline-field" },
     },
   });
-  await activity(row.id, "EXPERT_CALL_REQUESTED", { callId: call.id, expertUserId: expert });
+  const original = { startTime: call.startTime.toISOString(), endTime: call.endTime.toISOString() };
+  const moved = { startTime: "2027-01-03T10:00:00.000Z", endTime: "2027-01-03T11:00:00.000Z" };
+  await activity(row.id, "EXPERT_CALL_REQUESTED", { callId: call.id, expertUserId: expert, ...original });
+  const brief = await activity(row.id, "CONSULTATION_BRIEF_SAVED", { callId: call.id });
+  const rescheduled = await activity(row.id, "EXPERT_CALL_UPDATED", { callId: call.id, previousStartTime: original.startTime, previousEndTime: original.endTime, ...moved });
+  await db.leadExpertCall.update({ where: { id: call.id }, data: { scheduleVersion: 3, startTime: new Date("2027-02-01T10:00:00Z"), endTime: new Date("2027-02-01T11:00:00Z") } });
   for (const outcome of ["CONTACTED", "NO_ANSWER"] as const)
     await db.leadContactAttempt.create({
       data: { leadId: row.id, actorUserId: manager, requestId: randomUUID(), occurredAt: at, channel: "PHONE", outcome, note: "Recorded call" },
@@ -217,7 +234,19 @@ test("scheduled callbacks and consultations are not completed calls, while actua
   assert.equal(result.filter((e: any) => e.type === "CALLBACK_SCHEDULED").length, 1);
   assert.equal(result.find((e: any) => e.type === "CALLBACK_SCHEDULED").entityId, callback.callback.id);
   assert.equal(result.filter((e: any) => e.type === "EXPERT_CALL_REQUESTED").length, 1);
-  assert.equal(result.find((e: any) => e.type === "EXPERT_CALL_REQUESTED").data.consultation.status, "CONFIRMED");
+  const booked = result.find((e: any) => e.type === "EXPERT_CALL_REQUESTED");
+  assert.equal(booked.data.consultation.status, "CONFIRMED");
+  assert.equal(booked.data.consultation.startTime, original.startTime);
+  assert.equal(booked.data.startTime, original.startTime);
+  assert.equal(result.find((e: any) => e.activityId === brief.id).data.consultation.startTime, original.startTime);
+  await http(manager, "patch", `/sales/leads/${row.id}/activities/${rescheduled.id}/pin`).send({ pinned: true }).expect(200);
+  const readsBefore = revisionReads;
+  const one = (await feed(row.id, manager, { limit: 1 }).expect(200)).body.data;
+  assert.equal(one[0].activityId, rescheduled.id);
+  assert.equal(one[0].data.consultation.startTime, moved.startTime);
+  assert.equal(revisionReads, readsBefore);
+  const movedEvent = result.find((e: any) => e.activityId === rescheduled.id);
+  assert.deepEqual([movedEvent.data.previousStartTime, movedEvent.data.startTime, movedEvent.data.consultation.endTime], [original.startTime, moved.startTime, moved.endTime]);
   assert.deepEqual(new Set(result.filter((e: any) => e.type === "CONTACT_ATTEMPT").map((e: any) => e.data.outcome)), new Set(["CONTACTED", "NO_ANSWER"]));
   assert(!JSON.stringify(result).includes("not-a-timeline-field"));
 });
@@ -273,13 +302,12 @@ test("current ownership, permissions and per-type restrictions apply to managers
   await message(row.phoneNumber!, "OUTBOUND");
   await task(row.id);
   await task(row.id, expert);
-  const accepted = await activity(row.id, "LEAD_ACCEPTED", { managerId: manager, salesStage: "ASSIGNED" });
-  const changed = await activity(row.id, "LEAD_SALES_STAGE_CHANGED", { from: "UNPROCESSED", to: "ASSIGNED" });
+  await activity(row.id, "LEAD_ACCEPTED", { managerId: manager, salesStage: "ASSIGNED" });
+  await activity(row.id, "LEAD_SALES_STAGE_CHANGED", { from: "UNPROCESSED", to: "ASSIGNED" });
   await db.notificationLog.create({
     data: { leadId: row.id, userId: other, channel: "IN_APP", type: "LEAD_TASK_REMINDER", status: "SENT", content: "private", scheduledFor: at, sentAt: at },
   });
-  const sharedIds = (data: any[]) => data.map(e => e.activityId).sort();
-  assert.deepEqual(sharedIds((await feed(row.id, other).expect(200)).body.data), [accepted.id, changed.id].sort());
+  await feed(row.id, other).expect(404);
   const priorCursor = (await feed(row.id, manager, { limit: 1 }).expect(200)).body.meta.nextCursor;
   await feed(row.id, outsider).expect(404);
   await request(app.getHttpServer()).get(`/api/v1/sales/leads/${row.id}/activities`).expect(401);
@@ -294,8 +322,8 @@ test("current ownership, permissions and per-type restrictions apply to managers
   assert(!(await feed(row.id).expect(200)).body.data.some((e: any) => e.type === "WAZZUP_MESSAGE"));
   assert((await feed(row.id, director).expect(200)).body.data.some((e: any) => e.type === "WAZZUP_MESSAGE"));
   await db.lead.update({ where: { id: row.id }, data: { assignedSalesManagerId: other } });
-  await feed(row.id, manager, { cursor: priorCursor }).expect(409);
-  assert.deepEqual(sharedIds((await feed(row.id).expect(200)).body.data), [accepted.id, changed.id].sort());
+  await feed(row.id, manager, { cursor: priorCursor }).expect(404);
+  await feed(row.id).expect(404);
   assert((await feed(row.id, other).expect(200)).body.data.some((e: any) => e.type === "WAZZUP_MESSAGE"));
   await db.permission.update({ where: { code: "SALES_LEADS_READ_UNASSIGNED" }, data: { deletedAt: new Date() } });
   try {

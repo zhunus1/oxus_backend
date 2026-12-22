@@ -396,14 +396,14 @@ describe("LeadExpertCallService", () => {
 
     await service.respond(23, 6, { action: "decline", comment: "  Busy  " });
 
-    expect(tx.lead.update).toHaveBeenCalledWith({ where: { id: 8 }, data: { status: "NEW", statusChangedAt: expect.any(Date) } });
+    expect(tx.lead.update).toHaveBeenCalledWith({ where: { id: 8 }, data: { status: "NEW", statusChangedAt: expect.any(Date), consultationDate: null } });
     expect(tx.leadExpertCall.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: 6 },
         data: expect.objectContaining({ status: "DECLINED", responseComment: "Busy" }),
       }),
     );
-    expect(emitLeadUpdated).toHaveBeenCalledWith(18, updated.lead);
+    expect(emitLeadUpdated).toHaveBeenCalledWith(18, updated.lead, false);
     expect(emitExpertCallUpdated).toHaveBeenCalledWith(23, 18, updated);
     expect(tx.notificationLog.create).toHaveBeenCalledWith({
       data: expect.objectContaining({

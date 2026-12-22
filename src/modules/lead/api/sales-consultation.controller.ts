@@ -46,7 +46,11 @@ export class SalesConsultationController {
   @ApiConflictResponse({ description: "The consultation was not recorded as held or already has a different correction" })
   @ApiNotFoundResponse({ description: "Consultation not found on this deal" })
   @ApiForbiddenResponse({ description: "Sales Director with consultation correction permission required" })
-  @ApiOperation({ summary: "Correct a consultation recorded as held, retaining the original outcome in the audit history" })
+  @ApiOperation({
+    summary: "Correct a consultation recorded as held, retaining the original outcome in the audit history",
+    description:
+      "Returning to CONSULTATION_SCHEDULED requires another future booking (confirmed for short notice). The stage event records its callId and consultationDate. If the last held consultation is corrected without an eligible booking, the rebooking flow applies.",
+  })
   correct(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number, @Param("callId", ParseIntPipe) callId: number, @Body() dto: CorrectConsultationOutcomeDto) {
     return this.consultations.correct(req.user.id, id, callId, dto);
   }

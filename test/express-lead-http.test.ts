@@ -189,7 +189,7 @@ test("HTTP: profile and owned deals share an optional avatar managed by an admin
     const { data } = (await get("sales/leads").query({ search: lead.id }).expect(200)).body;
     assert.equal(data[0].assignedSalesManager.avatarUrl, avatarUrl);
     assert.equal((await detail(lead.id).expect(200)).body.assignedSalesManager.avatarUrl, avatarUrl);
-    assert.equal((await get("sales/leads", otherManagerId).query({ search: lead.id }).expect(200)).body.data[0].assignedSalesManager.avatarUrl, avatarUrl);
+    assert.deepEqual((await get("sales/leads", otherManagerId).query({ search: lead.id }).expect(200)).body.data, []);
   } finally {
     await update(null).expect(200);
   }
@@ -776,7 +776,7 @@ test("HTTP: selected school rows are assigned once at agreed working times and o
   assert.equal(lead.phoneNumber, phone);
   assert.equal(lead.salesStage, "SCHOOL_BASE");
   assert.equal(lead.acceptedAt, assigned.body.rows[0].assignedAt);
-  await detail(leadA, otherManagerId).expect(200);
+  await detail(leadA, otherManagerId).expect(404);
   await detail(leadB).expect(404);
 
   const status = (await api("get", endpoint).expect(200)).body;
@@ -801,7 +801,7 @@ test("HTTP: selected school rows are assigned once at agreed working times and o
   assert.equal(moved.body.transferredTaskCount, 1);
   assert.equal(moved.body.managerId, otherManagerId);
   assert.equal((await detail(leadA, otherManagerId).expect(200)).body.salesStage, "SCHOOL_BASE");
-  await detail(leadA).expect(200);
+  await detail(leadA).expect(404);
   const transferredTask = await prisma.leadTask.findUniqueOrThrow({ where: { id: task.id } });
   assert.equal(transferredTask.assigneeId, otherManagerId);
   assert.deepEqual(transferredTask.dueAt, task.dueAt);
@@ -929,19 +929,19 @@ test("a manager can choose an eligible colleague or take a deal and edit it as i
   assert.equal((await reassign(lead.id, change, managerId).expect(200)).body.changed, false);
   await edit(lead.id, { dealName: "Team deal" }).expect(200);
   await edit(lead.id, { dealName: "Old owner" }, otherManagerId).expect(404);
-  assert.equal((await detail(lead.id, otherManagerId).expect(200)).body.assignedSalesManagerId, managerId);
+  await detail(lead.id, otherManagerId).expect(404);
 });
 
-test("revoking reassignment permission preserves team reads and blocks manager selection and transfers", async () => {
+test("revoking reassignment permission preserves owner-only reads and blocks manager selection and transfers", async () => {
   const lead = await prisma.lead.create({ data: { assignedSalesManagerId: otherManagerId } });
   const permission = { code: "SALES_LEADS_REASSIGN" };
   const role = { code: "SALES_MANAGER" };
   await prisma.role.update({ where: role, data: { permissions: { disconnect: permission } } });
   try {
-    await detail(lead.id).expect(200);
+    await detail(lead.id).expect(404);
     await request(app.getHttpServer()).get("/api/v1/sales/responsible-managers").set("Authorization", authorization(managerId)).expect(403);
     await reassign(lead.id, { expectedManagerId: otherManagerId, managerId, requestId: randomUUID() }, managerId).expect(403);
-    assert.equal((await detail(lead.id).expect(200)).body.assignedSalesManagerId, otherManagerId);
+    await detail(lead.id).expect(404);
   } finally {
     await prisma.role.update({ where: role, data: { permissions: { connect: permission } } });
   }
@@ -1103,7 +1103,7 @@ test("the Sales queue hides contact data until exactly one manager claims the le
   const all = await request(app.getHttpServer()).get(salesPath).query({ limit: 100 }).set("Authorization", authorization(managerId)).expect(200);
   const ids = all.body.data.map((row: { id: number }) => row.id);
   assert(ids.includes(ownDeal.id));
-  assert(ids.includes(otherDeal.id));
+  assert(!ids.includes(otherDeal.id));
   assert(!ids.includes(unassignedDeal.id));
 
   const managers = [managerId, otherManagerId];
@@ -1117,7 +1117,7 @@ test("the Sales queue hides contact data until exactly one manager claims the le
   assert.equal(owned.body.email, email);
   assert.deepEqual(owned.body.submissions[0].rawPayload, input);
   assert.deepEqual(owned.body.tasks, outcomes[winner].body.tasks);
-  await detail(leadId, managers[1 - winner]).expect(200, owned.body);
+  await detail(leadId, managers[1 - winner]).expect(404);
   assert.equal(await prisma.leadActivity.count({ where: { leadId, type: "LEAD_ACCEPTED" } }), 1);
   const tasks = await prisma.leadTask.findMany({ where: { leadId } });
   assert.equal(tasks.length, 0);
@@ -1184,11 +1184,12 @@ test("Sales paginates a commercial stage using the same scope for rows and total
   const list = (query: object) => request(app.getHttpServer()).get(salesPath).query(query).set("Authorization", authorization(managerId));
   const params = { salesStage: "ASSIGNED", source: source.code, search: prefix, limit: 1 };
   const page = await list(params).expect(200);
-  assert.deepEqual(page.body.meta, { page: 1, limit: 1, total: 3, totalPages: 3 });
-  assert.equal(page.body.data[0].id, colleague.id);
+  assert.deepEqual(page.body.meta, { page: 1, limit: 1, total: 2, totalPages: 2 });
+  assert.equal(page.body.data[0].id, second.id);
+  assert.notEqual(page.body.data[0].id, colleague.id);
   assert.equal(page.body.data[0].salesStage, "ASSIGNED");
   const otherPage = await list({ ...params, page: 2 }).expect(200);
-  assert.equal(otherPage.body.data[0].id, second.id);
+  assert.equal(otherPage.body.data[0].id, first.id);
   const withLeadStatus = await list({ ...params, status: "RECALL" }).expect(200);
   assert.equal(withLeadStatus.body.meta.total, 1);
   assert.equal(withLeadStatus.body.data[0].id, first.id);
@@ -1388,7 +1389,7 @@ test("My tasks filters and paginates private tasks with their deals and protects
   await request(app.getHttpServer()).get(salesTasksPath).expect(401);
 });
 
-test("Sales lists project city from latest questionnaires for deals across managers without exposing raw payloads", async () => {
+test("Sales lists project city from latest questionnaires for owned deals without exposing raw payloads", async () => {
   const prefix = `city-${randomUUID()}`;
   const source = await prisma.leadSource.findUniqueOrThrow({ where: { code: "office-manual" } });
   const snapshots = [
@@ -1425,7 +1426,7 @@ test("Sales lists project city from latest questionnaires for deals across manag
     data: { leadId: noCityId, sourceId: source.id, rawPayload: { answers: [{ questionId: "city", optionIds: ["almaty"] }] }, receivedAt: new Date("2000-01-01") },
   });
   const colleague = await prisma.lead.create({ data: { displayName: `${prefix} colleague`, assignedSalesManagerId: otherManagerId, originSourceId: source.id } });
-  expected.set(colleague.id, null);
+
   const url = `/api/v1/sales/leads?status=NEW&search=${prefix}&limit=100`;
   await request(app.getHttpServer()).get(url).expect(401);
   const studentRole = await prisma.role.upsert({ where: { code: "STUDENT" }, create: { code: "STUDENT", name: "Student" }, update: {} });
@@ -1442,7 +1443,8 @@ test("Sales lists project city from latest questionnaires for deals across manag
   assert.equal(response.body.data.length, expected.size);
   for (const lead of response.body.data) {
     assert.equal(lead.city, expected.get(lead.id));
-    if (lead.id === noSubmission.id || lead.id === colleague.id) assert.deepEqual(lead.submissions, []);
+    assert.notEqual(lead.id, colleague.id);
+    if (lead.id === noSubmission.id) assert.deepEqual(lead.submissions, []);
     else {
       assert.deepEqual(Object.keys(lead.submissions[0]).sort(), ["id", "metrics", "receivedAt"]);
       assert.deepEqual(lead.submissions[0].metrics, { score: 20 });
@@ -1508,28 +1510,27 @@ const completeStageFields = () => ({
   phone: "+77770010020",
   inquiryType: "INBOUND",
   source: "phone-call",
-  originalSourceText: "Пришёл в офис",
 });
 
-test("Sales requires saved card fields, then allows direct moves to every column without fictitious business facts", async () => {
+test("Sales requires saved card fields, and expert booking for consultation placement without fictitious business facts", async () => {
   const lead = await prisma.lead.create({ data: { assignedSalesManagerId: managerId, salesStage: "ASSIGNED" } });
   const queued = await prisma.lead.create({ data: { salesStage: "UNPROCESSED" } });
   await stage(lead.id, { salesStage: "IN_PROGRESS" }, otherManagerId).expect(404);
   await stage(queued.id, { salesStage: "ASSIGNED" }).expect(404);
   await stage(lead.id, { salesStage: "UNKNOWN" }).expect(400);
-  const missing = (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(409)).body;
+  const missing = (await stage(lead.id, { salesStage: "IN_PROGRESS" }).expect(409)).body;
   assert.equal(missing.code, "LEAD_STAGE_FIELDS_REQUIRED");
-  assert.equal(missing.targetStage, "CONSULTATION_SCHEDULED");
-  for (const field of ["studentName", "city", "targetCountryIds", "studyAbroadPlan", "firstName", "lastName", "phone", "originalSourceText", "consultationDate"])
-    assert(missing.fields.includes(field), field);
+  assert.equal(missing.targetStage, "IN_PROGRESS");
+  for (const field of ["studentName", "city", "targetCountryIds", "studyAbroadPlan", "firstName", "lastName", "phone"]) assert(missing.fields.includes(field), field);
+  assert(!missing.fields.includes("originalSourceText"));
   await edit(lead.id, completeStageFields()).expect(200);
-  const missingDate = (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(409)).body;
-  assert.deepEqual(missingDate.fields, ["consultationDate"]);
-  const date = new Date(Date.now() + 3600_000).toISOString();
-  const scheduled = (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED", consultationDate: date, expectedStage: "ASSIGNED" }).expect(200)).body;
-  assert.equal(scheduled.consultationDate, date);
-  assert.equal(scheduled.status, "NEW");
-  await stage(lead.id, { salesStage: "IN_PROGRESS", expectedStage: "ASSIGNED" }).expect(409);
+  for (const consultationDate of [undefined, new Date(Date.now() + 3600_000).toISOString()]) {
+    assert.equal((await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED", consultationDate }).expect(409)).body.code, "CONSULTATION_BOOKING_REQUIRED");
+  }
+  const moved = (await stage(lead.id, { salesStage: "IN_PROGRESS", expectedStage: "ASSIGNED" }).expect(200)).body;
+  assert.equal(moved.originalSourceText, null);
+  assert.equal(moved.source.code, "phone-call");
+  await stage(lead.id, { salesStage: "NO_ANSWER", expectedStage: "ASSIGNED" }).expect(409);
   for (const salesStage of ["PREPAYMENT_RECEIVED", "POTENTIAL_CLIENT", "CONSULTATION_COMPLETED", "NO_ANSWER", "SCHOOL_BASE", "IN_PROGRESS", "ASSIGNED", "UNPROCESSED"]) {
     const moved = (await stage(lead.id, { salesStage }).expect(200)).body;
     assert.equal(moved.salesStage, salesStage);
@@ -1592,7 +1593,17 @@ test("Changing a working stage preserves a real booking; archiving cancels it", 
   await stage(lead.id, { salesStage: "IN_PROGRESS" }).expect(200);
   assert.deepEqual(await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } }), call);
   assert.equal((await detail(lead.id).expect(200)).body.status, "CALL_SCHEDULED");
+  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { status: "REQUESTED", shortNotice: true } });
+  assert.equal(
+    (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED", consultationDate: call.startTime.toISOString() }).expect(409)).body.code,
+    "CONSULTATION_BOOKING_REQUIRED",
+  );
+  await prisma.leadExpertCall.update({ where: { id: call.id }, data: { status: "CONFIRMED" } });
   assert.equal((await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED" }).expect(200)).body.consultationDate, call.startTime.toISOString());
+  assert.equal(
+    (await stage(lead.id, { salesStage: "CONSULTATION_SCHEDULED", consultationDate: call.endTime.toISOString() }).expect(409)).body.code,
+    "CONSULTATION_BOOKING_REQUIRED",
+  );
   await stage(lead.id, { salesStage: "CLOSED_LOST" }).expect(200);
   const cancelled = await prisma.leadExpertCall.findUniqueOrThrow({ where: { id: call.id } });
   assert.equal(cancelled.status, "CANCELLED");
@@ -1680,7 +1691,7 @@ test("Sales combines city, branch, stage and search with pagination and matching
   await edit(third.id, { branchCode: "shymkent" }).expect(200);
   const unknown = await create(managerId, token, "other");
   await edit(unknown.id, { branchCode: "almaty" }).expect(200);
-  const colleague = await create(otherManagerId, token, "shymkent");
+  await create(otherManagerId, token, "shymkent");
   await create(null, token, "shymkent");
   const get = (endpoint: string, query: object) => request(app.getHttpServer()).get(endpoint).set("Authorization", authorization(managerId)).query(query);
   const filters = { branchCode: "almaty", search: token, status: "NEW", salesStage: "ASSIGNED" };
@@ -1705,11 +1716,11 @@ test("Sales combines city, branch, stage and search with pagination and matching
   await get(salesPath, { branchCode: "invalid" }).expect(400);
   const cityQuery = { source: source.code, city: "Шымкент", search: token };
   const allBranches = (await get(salesPath, cityQuery).expect(200)).body;
-  assert.equal(allBranches.meta.total, 4);
-  assert.deepEqual(new Set(allBranches.data.map((row: { id: number }) => row.id)), new Set([first.id, second.id, third.id, colleague.id]));
+  assert.equal(allBranches.meta.total, 3);
+  assert.deepEqual(new Set(allBranches.data.map((row: { id: number }) => row.id)), new Set([first.id, second.id, third.id]));
   const cityBuckets = (await get(`${salesPath}/cities`, cityQuery).expect(200)).body.data;
   assert.equal(cityBuckets.length, 1);
-  assert.equal(cityBuckets[0].count, 4);
+  assert.equal(cityBuckets[0].count, 3);
   const sameBranch = (await get(salesPath, { branchCode: "almaty", search: token }).expect(200)).body.data;
   assert.equal(sameBranch.find((row: { id: number }) => row.id === unknown.id)?.city, null);
 });
@@ -1816,7 +1827,7 @@ test("Express OTHER text survives ingestion and is returned in the authorized Sa
 
   await request(app.getHttpServer()).get(`/api/v1/sales/leads/${leadId}`).expect(401);
   await prisma.lead.update({ where: { id: leadId }, data: { assignedSalesManagerId: otherManagerId } });
-  await detail(leadId).expect(200);
+  await detail(leadId).expect(404);
   const owned = await detail(leadId, otherManagerId).expect(200);
   assert.equal(owned.body.submissions[0].normalizedPayload.studyFieldsOther, "Архитектура");
 });

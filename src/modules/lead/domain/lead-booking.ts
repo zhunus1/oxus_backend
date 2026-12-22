@@ -2,6 +2,8 @@ import { BadRequestException } from "@nestjs/common";
 import { getLocalDateParts, zonedLocalToUtc } from "src/common/helpers/timezone";
 import { MEETING_BOOKING_MIN_LEAD_MS } from "src/common/constants/booking.constants";
 
+export const activeBookingExpert = { deletedAt: null, role: { code: "EXPERT", deletedAt: null }, consultantProfile: { isActive: true } } as const;
+
 const CONSULTATION_MINUTES = 60;
 const BOOKING_STEP_MINUTES = 15;
 const BRIEF_BUFFER_MINUTES = 15;

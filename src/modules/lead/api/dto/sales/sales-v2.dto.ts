@@ -115,7 +115,11 @@ export class CreateManualLeadV2Dto extends IntersectionType(
   @IsIn(["ru", "kk"])
   locale?: "ru" | "kk";
 
-  @ApiPropertyOptional({ enum: SalesStage, default: SalesStage.UNPROCESSED })
+  @ApiPropertyOptional({
+    enum: Object.values(SalesStage).filter(stage => stage !== SalesStage.CONSULTATION_SCHEDULED),
+    default: SalesStage.UNPROCESSED,
+    description: "Create the deal before using the expert booking flow for CONSULTATION_SCHEDULED.",
+  })
   @IsOptional()
   @IsEnum(SalesStage)
   salesStage?: SalesStage;

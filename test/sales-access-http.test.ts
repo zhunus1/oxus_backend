@@ -130,10 +130,10 @@ after(async () => {
   else process.env.JWT_SECRET = previousSecret;
 });
 
-test("legacy routes require authentication and reject technical administrator access", async () => {
+test("legacy routes require authentication and grant read-only administrator access", async () => {
   await request(app.getHttpServer()).get("/api/v1/leads").expect(401);
   await request(app.getHttpServer()).patch(`/api/v1/leads/${ownId}/contact`).expect(401);
-  await http(admin, "get", "/leads").expect(403);
+  await http(admin, "get", "/leads").expect(200);
   await http(admin, "patch", `/leads/${ownId}/contact`).expect(403);
 });
 
@@ -152,7 +152,7 @@ test("legacy expert list contains only assigned leads and contact toggle enforce
 
 test("legacy manager reads assigned leads and updates owned leads while retaining the phone response field", async () => {
   const rows = (await http(manager, "get", "/leads").expect(200)).body;
-  assert.deepEqual(new Set(rows.map((row: { id: number }) => row.id)), new Set([ownId, otherId, expertId]));
+  assert.deepEqual(new Set(rows.map((row: { id: number }) => row.id)), new Set([ownId]));
   assert.equal(rows[0].phone, "+77001234567");
   await http(manager, "patch", `/leads/${ownId}/contact`)
     .expect(200)
@@ -180,9 +180,9 @@ test("public legacy submission still persists the inquiry and its original paylo
   assert.equal(lead.submissions[0].rawPayload && (lead.submissions[0].rawPayload as { email: string }).email, input.email);
 });
 
-for (const role of ["SALES_DIRECTOR", "COMPANY_DIRECTOR"] as const) {
+for (const role of ["SALES_DIRECTOR", "COMPANY_DIRECTOR", "ADMIN"] as const) {
   test(`${role} reads all owners and pool with valid pagination, filters and full card`, async () => {
-    const actor = role === "SALES_DIRECTOR" ? director : company;
+    const actor = role === "SALES_DIRECTOR" ? director : role === "ADMIN" ? admin : company;
     const legacy = (await http(actor, "get", "/leads").expect(200)).body;
     assert(legacy.some((row: { id: number }) => row.id === otherId));
     assert(!legacy.some((row: { id: number }) => row.id === deletedId));
@@ -200,6 +200,9 @@ for (const role of ["SALES_DIRECTOR", "COMPANY_DIRECTOR"] as const) {
     assert(page.meta.total >= 4);
     const card = (await http(actor, "get", `/sales/leads/${otherId}`).expect(200)).body;
     assert.equal(card.phoneNumber, "+77001234567");
+    const totals = (await http(actor, "get", "/sales/leads/summary").expect(200)).body;
+    assert.equal(totals.NEW, await db.lead.count({ where: { deletedAt: null, status: "NEW" } }));
+    await http(actor, "get", `/sales/leads/${otherId}/activities`).expect(200);
     assert.equal(card.nextTask.title, "Manager next action");
     const pool = (await http(actor, "get", `/sales/leads/${poolId}`).expect(200)).body;
     assert.equal(pool.phoneNumber, "+77001234567");
@@ -216,22 +219,26 @@ for (const role of ["SALES_DIRECTOR", "COMPANY_DIRECTOR"] as const) {
     await http(actor, "post", `/sales/leads/${otherId}/tasks`).send({ title: "Unauthorized", dueAt: new Date().toISOString() }).expect(403);
   });
 }
-test("manager lists and opens assigned deals across owners and sees anonymized pool previews", async () => {
+test("manager lists and opens owned deals and sees anonymized pool previews", async () => {
   const page = (await http(manager, "get", "/sales/leads").expect(200)).body;
   assert(page.data.some((row: { id: number }) => row.id === ownId));
-  assert.equal(page.data.find((row: { id: number }) => row.id === otherId).nextTask.title, "Manager next action");
+  assert(!page.data.some((row: { id: number }) => row.id === otherId || row.id === expertId));
   const preview = page.data.find((row: { id: number }) => row.id === poolId);
   assert(preview);
   assert.equal(preview.phoneNumber, undefined);
   await http(manager, "get", `/sales/leads/${ownId}`).expect(200);
-  const card = (await http(manager, "get", `/sales/leads/${otherId}`).expect(200)).body;
-  assert.equal(card.assignedSalesManagerId, otherManager);
-  assert.deepEqual(
-    card.tasks.map((task: { title: string }) => task.title),
-    ["Manager next action"],
-  );
+  await http(manager, "get", `/sales/leads/${otherId}`).expect(404);
+  for (const search of [otherId, `Other owner ${run}`]) {
+    const matches = (await http(manager, "get", "/sales/leads").query({ search }).expect(200)).body;
+    assert(!matches.data.some((row: { id: number }) => row.id === otherId));
+    if (typeof search === "string") assert.equal(matches.meta.total, 0);
+  }
+  const queue = await db.lead.create({ data: { salesStage: "UNPROCESSED", assignedSalesManagerId: otherManager, displayName: run } });
+  const assignedPreview = (await http(manager, "get", `/sales/leads/${queue.id}`).expect(200)).body;
+  assert.deepEqual(Object.keys(assignedPreview).sort(), Object.keys(preview).sort());
+  await http(manager, "get", `/sales/leads/${queue.id}/activities`).expect(404);
   await http(expert, "get", "/sales/leads").expect(403);
-  await http(admin, "get", "/sales/leads").expect(403);
+  await http(admin, "get", "/sales/leads").expect(200);
 });
 
 test("soft-deleted read permission revokes REST access with the same JWT", async () => {
@@ -296,8 +303,15 @@ for (const role of ["SALES_MANAGER", "EXPERT", "SALES_DIRECTOR"] as const) {
       await db.permission.update({ where: { code: permission }, data: { deletedAt: new Date() } });
       const denied = client();
       await realtime.handleConnection(denied.socket);
-      assert.equal(denied.socket.connected, false);
-      assert.equal(denied.rooms.length, 1, "Only the session revocation room may be joined");
+      if (role === "SALES_DIRECTOR") {
+        assert.equal(denied.socket.connected, true);
+        assert(denied.rooms.includes("sales:all-deals"));
+        assert(!denied.rooms.some(room => room.startsWith("sales:director:")));
+        realtime.handleDisconnect(denied.socket);
+      } else {
+        assert.equal(denied.socket.connected, false);
+        assert.equal(denied.rooms.length, 1);
+      }
       await realtime.revalidateSessions();
       assert.equal(first.socket.connected, false);
       await db.permission.update({ where: { code: permission }, data: { deletedAt: null } });
@@ -312,13 +326,13 @@ for (const role of ["SALES_MANAGER", "EXPERT", "SALES_DIRECTOR"] as const) {
   });
 }
 
-test("reassignment transfers editing rights while both managers retain read access", async () => {
+test("reassignment transfers full read and edit access to the new owner", async () => {
   try {
     await db.lead.update({ where: { id: ownId }, data: { assignedSalesManagerId: otherManager } });
     const rows = (await http(manager, "get", "/leads").expect(200)).body;
-    assert(rows.some((row: { id: number }) => row.id === ownId));
+    assert(!rows.some((row: { id: number }) => row.id === ownId));
     await http(manager, "patch", `/leads/${ownId}/contact`).expect(404);
-    await http(manager, "get", `/sales/leads/${ownId}`).expect(200);
+    await http(manager, "get", `/sales/leads/${ownId}`).expect(404);
     await http(otherManager, "get", `/sales/leads/${ownId}`).expect(200);
     const current = (await http(otherManager, "get", "/leads").expect(200)).body;
     assert(current.some((row: { id: number }) => row.id === ownId));
@@ -327,15 +341,15 @@ test("reassignment transfers editing rights while both managers retain read acce
   }
 });
 
-test("technical administrator permissions alone do not confer commercial ownership or director access", async () => {
+test("administrator read access does not confer commercial mutation rights", async () => {
   await db.role.update({
     where: { code: "ADMIN" },
     data: { permissions: { connect: [P.READ_REPORTS, P.READ_UNASSIGNED, P.MANAGE_OWN, P.RESPOND_EXPERT_CALL].map(code => ({ code })) } },
   });
   try {
-    await http(admin, "get", "/leads").expect(403);
-    await http(admin, "get", "/sales/leads").expect(403);
-    await http(admin, "get", `/sales/leads/${ownId}`).expect(403);
+    await http(admin, "get", "/leads").expect(200);
+    await http(admin, "get", "/sales/leads").expect(200);
+    await http(admin, "get", `/sales/leads/${ownId}`).expect(200);
     await http(admin, "patch", `/leads/${ownId}/contact`).expect(403);
   } finally {
     await db.role.update({ where: { code: "ADMIN" }, data: { permissions: { set: [] } } });

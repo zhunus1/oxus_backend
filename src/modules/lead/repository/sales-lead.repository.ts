@@ -33,7 +33,7 @@ import { normalizePhoneNumber } from "../domain/phone-number";
 import { firstContactDueAt, FIRST_CONTACT_TASK } from "../domain/first-contact-task";
 import { recordInitialAssignment } from "../domain/task-sla-notification";
 import { salesCountryIds, salesQueuePreview } from "../domain/sales-lead-display";
-import { assertSalesStageFields, completedCalls, recordSalesStageChange } from "../domain/sales-stage-transition";
+import { assertSalesStageFields, consultationBookingRequired, completedCalls, recordSalesStageChange } from "../domain/sales-stage-transition";
 import { cancelConsultationWork, isSalesOutreachTask, salesOutreachTaskWhere } from "../domain/consultation-tasks";
 import { countryRows, presentDeal, dealNameSelect, dealPageDisplay, latestDisplaySubmission, questionnaireRows, type Country, type QuestionnaireRow } from "./sales-deal-display";
 import { matchingSalesLeads } from "./sales-lead-filters";
@@ -101,10 +101,11 @@ const queuePreviewSelect = { id: true, status: true, createdAt: true } as const;
 const availableSalesPool = {
   assignedSalesManagerId: null,
   status: LeadStatus.NEW,
-  AND: [{ OR: [{ inquiryType: null }, { inquiryType: { not: "SCHOOL_BASE" } }] }, { OR: [{ salesStage: null }, { salesStage: { not: "SCHOOL_BASE" } }] }],
+  AND: [{ OR: [{ inquiryType: null }, { inquiryType: { not: "SCHOOL_BASE" } }] }, { OR: [{ salesStage: null }, { salesStage: "UNPROCESSED" }] }],
 } satisfies Prisma.LeadWhereInput;
 
-const managerVisibleDeals = { OR: [{ assignedSalesManagerId: { not: null } }, availableSalesPool] } satisfies Prisma.LeadWhereInput;
+const sharedQueue = { OR: [{ salesStage: "UNPROCESSED" }, { ...availableSalesPool, salesStage: null }] } satisfies Prisma.LeadWhereInput;
+const managerVisibleDeals = (managerId: number): Prisma.LeadWhereInput => ({ OR: [{ assignedSalesManagerId: managerId }, sharedQueue] });
 
 type TaskSummaryRow = {
   leadId: number;
@@ -212,7 +213,7 @@ export class SalesLeadRepository {
   async list(managerId: number, query: SalesLeadQueryDto) {
     const readAll = await this.authorizeRead(managerId);
     const [{ ids, total }] = await this.prisma.$queryRaw<{ ids: number[]; total: number }[]>(Prisma.sql`
-      ${matchingSalesLeads(query, false, readAll)}
+      ${matchingSalesLeads(query, managerId, readAll)}
       SELECT (SELECT ARRAY(SELECT id FROM matched ORDER BY "createdAt" DESC, id DESC LIMIT ${query.limit} OFFSET ${(query.page - 1) * query.limit})) AS ids,
         COUNT(*)::int AS total FROM matched
     `);
@@ -221,13 +222,13 @@ export class SalesLeadRepository {
       where: {
         id: { in: ids },
         deletedAt: null,
-        ...(readAll ? {} : managerVisibleDeals),
+        ...(readAll ? {} : managerVisibleDeals(managerId)),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       include: salesLeadListInclude,
     });
 
-    const fullCards = readAll ? data : data.filter(lead => lead.assignedSalesManagerId !== null);
+    const fullCards = readAll ? data : data.filter(lead => lead.assignedSalesManagerId === managerId);
     const [display, taskSummaries] = await Promise.all([
       dealPageDisplay(this.prisma, fullCards),
       this.taskSummaries(
@@ -239,7 +240,7 @@ export class SalesLeadRepository {
     ]);
     return {
       data: data.map(lead => {
-        if (!readAll && lead.assignedSalesManagerId === null) return salesQueuePreview(lead);
+        if (!readAll && lead.assignedSalesManagerId !== managerId) return salesQueuePreview(lead);
         const tasks = taskSummaries.get(lead.id);
         return {
           ...display.get(lead.id)!,
@@ -398,9 +399,9 @@ export class SalesLeadRepository {
   }
 
   async cities(managerId: number, query: SalesLeadFiltersDto) {
-    await this.authorizeRead(managerId);
+    const readAll = await this.authorizeRead(managerId);
     return this.prisma.$queryRaw<{ city: string; count: number }[]>(Prisma.sql`
-      ${matchingSalesLeads(query, true)}
+      ${matchingSalesLeads(query, managerId, readAll, true)}
       SELECT min(city) AS city, count(*)::int AS count
       FROM matched WHERE city IS NOT NULL
       GROUP BY lower(city COLLATE "und-x-icu")
@@ -464,7 +465,7 @@ export class SalesLeadRepository {
 
   /** Counts lead statuses in one query. */
   async summary(managerId: number) {
-    await this.authorizeRead(managerId);
+    const readAll = await this.authorizeRead(managerId);
     const statuses = [
       LeadStatus.NEW,
       LeadStatus.CALL_SCHEDULED,
@@ -476,7 +477,7 @@ export class SalesLeadRepository {
     ];
     const counts = await this.prisma.lead.groupBy({
       by: ["status"],
-      where: { deletedAt: null, ...managerVisibleDeals },
+      where: { deletedAt: null, ...(readAll ? {} : managerVisibleDeals(managerId)) },
       _count: { _all: true },
     });
     const summary = Object.fromEntries(statuses.map(status => [status, 0])) as Record<LeadStatus, number>;
@@ -492,6 +493,7 @@ export class SalesLeadRepository {
         role: {
           deletedAt: null,
           OR: [
+            { code: "ADMIN" },
             { code: SALES_MANAGER_ROLE, permissions: { some: { code: LEAD_PERMISSION.READ_UNASSIGNED, deletedAt: null } } },
             { code: { in: [SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE] }, permissions: { some: { code: LEAD_PERMISSION.READ_REPORTS, deletedAt: null } } },
           ],
@@ -515,11 +517,11 @@ export class SalesLeadRepository {
     return this.card(lead, db, questionnaire);
   }
 
-  /** Managers can read any assigned deal. Directors can also read full unassigned cards. */
+  /** Full cards are visible to their owner and authorized supervisors. */
   async findVisibleDetail(leadId: number, managerId: number) {
     const readAll = await this.authorizeRead(managerId);
     const lead = await this.prisma.lead.findFirst({
-      where: { id: leadId, ...(readAll ? {} : { assignedSalesManagerId: { not: null } }), deletedAt: null },
+      where: { id: leadId, ...(readAll ? {} : { assignedSalesManagerId: managerId }), deletedAt: null },
       include: ownedLeadDetailInclude(),
     });
     if (!lead) return null;
@@ -596,23 +598,14 @@ export class SalesLeadRepository {
       if (!existing) throw new NotFoundException("Lead not found");
       const { salesStage, expectedStage } = dto;
       const [questionnaire] = await questionnaireRows(tx, latestQuestionnaireIds(existing));
-      if (existing.salesStage === salesStage) {
-        if (salesStage === "CONSULTATION_SCHEDULED" && dto.consultationDate && new Date(dto.consultationDate).getTime() !== existing.consultationDate?.getTime()) {
-          if (expectedStage !== undefined && expectedStage !== existing.salesStage) throw new ConflictException("The deal changed stage. Refresh and retry.");
-          const consultationDate = new Date(dto.consultationDate);
-          const updated = await tx.lead.update({ where: { id: leadId }, data: { consultationDate } });
-          await tx.leadActivity.create({
-            data: {
-              leadId,
-              actorUserId: managerId,
-              type: LEAD_ACTIVITY.DETAILS_UPDATED,
-              metadata: { changes: { consultationDate: { from: existing.consultationDate?.toISOString() ?? null, to: consultationDate.toISOString() } } },
-            },
-          });
-          return { lead: await this.card({ ...existing, ...updated }, tx, questionnaire), changed: true, cancelledExpertCalls: [] };
-        }
-        return { lead: await this.card(existing, tx, questionnaire), changed: false, cancelledExpertCalls: [] };
+      const booking = existing.expertCalls.find(call => call.status === "CONFIRMED" || (call.status === "REQUESTED" && !call.shortNotice));
+      if (
+        salesStage === "CONSULTATION_SCHEDULED" &&
+        (!booking || (existing.salesStage !== salesStage && booking.startTime <= new Date()) || (dto.consultationDate && +new Date(dto.consultationDate) !== +booking.startTime))
+      ) {
+        throw consultationBookingRequired();
       }
+      if (existing.salesStage === salesStage) return { lead: await this.card(existing, tx, questionnaire), changed: false, queueChanged: false, cancelledExpertCalls: [] };
       if (expectedStage !== undefined && expectedStage !== existing.salesStage) throw new ConflictException("The deal changed stage. Refresh and retry.");
 
       const reason = dto.reason?.trim();
@@ -621,10 +614,8 @@ export class SalesLeadRepository {
         return { ...closed, lead: await this.card(closed.lead, tx, questionnaire), changed: true };
       }
 
-      const booking = existing.expertCalls.find(call => call.status === "CONFIRMED" || (call.status === "REQUESTED" && !call.shortNotice));
-      const consultationDate = dto.consultationDate ? new Date(dto.consultationDate) : (booking?.startTime ?? existing.consultationDate);
       const card = await this.card(existing, tx, questionnaire);
-      assertSalesStageFields(card, salesStage, reason, consultationDate);
+      assertSalesStageFields(card, salesStage, reason);
       const reopening = existing.salesStage === "CLOSED_LOST" || existing.status === LeadStatus.REJECTED;
       const reopenedStatus = booking
         ? booking.format === "OFFICE"
@@ -637,16 +628,21 @@ export class SalesLeadRepository {
         where: { id: leadId },
         data: {
           salesStage,
-          ...(salesStage === "CONSULTATION_SCHEDULED" ? { consultationDate } : {}),
+          ...(salesStage === "CONSULTATION_SCHEDULED" && booking ? { consultationDate: booking.startTime } : {}),
           ...(reopening ? { rejectedAt: null, rejectionReason: null } : {}),
           ...(existing.status === LeadStatus.REJECTED ? leadStatusUpdate(existing.status, reopenedStatus) : {}),
         },
       });
       await recordSalesStageChange(tx, existing, managerId, salesStage, reason, {
         manual: true,
-        ...(salesStage === "CONSULTATION_SCHEDULED" && consultationDate ? { consultationDate: consultationDate.toISOString() } : {}),
+        ...(salesStage === "CONSULTATION_SCHEDULED" && booking ? { callId: booking.id, consultationDate: booking.startTime.toISOString() } : {}),
       });
-      return { lead: await this.card({ ...existing, ...updated }, tx, questionnaire), changed: true, cancelledExpertCalls: [] };
+      return {
+        lead: await this.card({ ...existing, ...updated }, tx, questionnaire),
+        changed: true,
+        queueChanged: existing.salesStage === "UNPROCESSED" || salesStage === "UNPROCESSED",
+        cancelledExpertCalls: [],
+      };
     });
   }
 
@@ -779,7 +775,7 @@ export class SalesLeadRepository {
 
   async findUnassignedPreview(leadId: number) {
     const lead = await this.prisma.lead.findFirst({
-      where: { id: leadId, deletedAt: null, ...availableSalesPool },
+      where: { id: leadId, deletedAt: null, ...sharedQueue },
       select: queuePreviewSelect,
     });
     return lead ? salesQueuePreview(lead) : null;
@@ -843,7 +839,7 @@ export class SalesLeadRepository {
           if (!isDeepStrictEqual((activity?.metadata as { request?: unknown } | null)?.request, request))
             throw new ConflictException("This request ID was used for another callback request");
           const lead = await tx.lead.findUniqueOrThrow({ where: { id: leadId }, include: ownedLeadDetailInclude(managerId) });
-          return { lead: await this.card(lead, tx, (await questionnaireRows(tx, latestQuestionnaireIds(lead)))[0]), callback, notification: null };
+          return { lead: await this.card(lead, tx, (await questionnaireRows(tx, latestQuestionnaireIds(lead)))[0]), callback, notification: null, queueChanged: false };
         }
         if (scheduledFor <= new Date()) throw new BadRequestException("scheduledFor must be a future date");
       }
@@ -894,7 +890,12 @@ export class SalesLeadRepository {
         },
       });
 
-      return { lead: await this.card(lead, tx, (await questionnaireRows(tx, latestQuestionnaireIds(lead)))[0]), callback, notification };
+      return {
+        lead: await this.card(lead, tx, (await questionnaireRows(tx, latestQuestionnaireIds(lead)))[0]),
+        callback,
+        notification,
+        queueChanged: owned.salesStage === "UNPROCESSED" && owned.status !== lead.status,
+      };
     });
   }
 
@@ -979,7 +980,7 @@ export class SalesLeadRepository {
               include: ownedLeadDetailInclude(managerId),
             });
 
-      return { kind: "updated" as const, callback, notification, lead };
+      return { kind: "updated" as const, callback, notification, lead, queueChanged: owned.salesStage === "UNPROCESSED" && owned.status !== lead.status };
     });
   }
 
@@ -996,7 +997,7 @@ export class SalesLeadRepository {
     const leadId = owned.id;
     if (owned.salesStage === "CLOSED_LOST" && (reason === undefined || owned.rejectionReason === reason)) {
       const lead = await tx.lead.findUniqueOrThrow({ where: { id: leadId }, include: ownedLeadDetailInclude(managerId) });
-      return { lead, cancelledExpertCalls: [] };
+      return { lead, queueChanged: false, cancelledExpertCalls: [] };
     }
     if (closeReasonCode === "NO_ANSWER") await assertNoAnswerClosure(tx, owned);
     await endPauseForClosedDeal(tx, owned, managerId, new Date());
@@ -1029,7 +1030,7 @@ export class SalesLeadRepository {
     });
     await tx.leadActivity.create({ data: { leadId, actorUserId: managerId, type: LEAD_ACTIVITY.REJECTED, metadata: { reason: reason ?? null } } });
     if (owned.salesStage !== "CLOSED_LOST") await recordSalesStageChange(tx, owned, managerId, "CLOSED_LOST", reason);
-    return { lead, cancelledExpertCalls };
+    return { lead, cancelledExpertCalls, queueChanged: owned.salesStage === "UNPROCESSED" };
   }
 
   /** Rechecks ownership inside the transaction and prevents changes after contract preparation. */
@@ -1073,10 +1074,6 @@ export class SalesLeadRepository {
 
   /** Reuse Sales read grants, with the existing assigned-expert/contract rules for shared materials. */
   async assertActivityReadAccess(actorId: number, leadId: number, db: Prisma.TransactionClient = this.prisma) {
-    return this.activityAccess(actorId, leadId, db, "protected");
-  }
-
-  private async activityAccess(actorId: number, leadId: number, db: Prisma.TransactionClient, purpose: "timeline" | "protected") {
     const expert = await db.user.findFirst({
       where: { id: actorId, deletedAt: null, role: { code: "EXPERT", deletedAt: null, permissions: { some: { code: LEAD_PERMISSION.RESPOND_EXPERT_CALL, deletedAt: null } } } },
       select: { id: true },
@@ -1086,18 +1083,18 @@ export class SalesLeadRepository {
       where: {
         id: leadId,
         deletedAt: null,
-        ...(expert ? { assignedExpertUserId: actorId } : readAll ? {} : { assignedSalesManagerId: purpose === "timeline" ? { not: null } : actorId }),
+        ...(expert ? { assignedExpertUserId: actorId } : readAll ? {} : { assignedSalesManagerId: actorId }),
       },
       select: { assignedSalesManagerId: true, contractId: true },
     });
     if (!lead) throw new NotFoundException("Lead not found");
     if (expert && lead.contractId) await assertContractAccess(db, lead.contractId, actorId);
-    return { expert: !!expert, colleague: !expert && !readAll && lead.assignedSalesManagerId !== actorId };
+    return { expert: !!expert };
   }
 
   timeline(actorId: number, leadId: number, query: SalesTimelineQueryDto) {
     return leadTransaction(this.prisma, async tx => {
-      const access = await this.activityAccess(actorId, leadId, tx, "timeline");
+      const access = await this.assertActivityReadAccess(actorId, leadId, tx);
       return salesTimeline(tx, actorId, leadId, access, query);
     });
   }

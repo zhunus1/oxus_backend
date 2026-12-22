@@ -20,6 +20,10 @@ const stageOrder: Record<SalesStage, number> = {
 export const activeCalls = { status: { in: ["REQUESTED", "CONFIRMED"] } } satisfies Prisma.LeadExpertCallWhereInput;
 export const scheduledCalls = { OR: [{ status: "CONFIRMED" }, { status: "REQUESTED", shortNotice: false }] } satisfies Prisma.LeadExpertCallWhereInput;
 
+export function consultationBookingRequired() {
+  return new ConflictException({ code: "CONSULTATION_BOOKING_REQUIRED", message: "Book an expert slot and obtain confirmation if required" });
+}
+
 export function hasWorkingQualification(lead: Partial<Pick<Lead, "familyInterestConfirmed" | "inquiryRequest" | "qualification">>) {
   return lead.familyInterestConfirmed === true && !!lead.inquiryRequest?.trim() && (lead.qualification === "QUALIFIED" || lead.qualification === "NEEDS_CLARIFICATION");
 }
@@ -66,30 +70,19 @@ export async function consultationOutcomeStage(
       target = preConsultationStage(lead);
     }
   }
-  if (target === undefined) return {};
+  // The unique active-call index allows only one current booking per deal.
+  if (target === undefined) return { consultationDate: null };
   await recordSalesStageChange(tx, lead, actorId, target, outcome, { callId, outcome });
-  return { salesStage: target };
+  return { salesStage: target, consultationDate: null };
 }
 
 type StageCard = Pick<
   Lead,
-  | "id"
-  | "studentName"
-  | "role"
-  | "displayName"
-  | "studyAbroadPlan"
-  | "assignedSalesManagerId"
-  | "firstName"
-  | "lastName"
-  | "phoneNumber"
-  | "inquiryType"
-  | "originalSourceText"
-  | "status"
-  | "salesStage"
+  "id" | "studentName" | "role" | "displayName" | "studyAbroadPlan" | "assignedSalesManagerId" | "firstName" | "lastName" | "phoneNumber" | "inquiryType" | "status" | "salesStage"
 > & { city: string | null; targetCountry: unknown; source: unknown };
 
 /** Manual Kanban placement requires saved card data, with factual workflows handled by their own endpoints. */
-export function assertSalesStageFields(card: StageCard, target: SalesStage, reason?: string, consultationDate?: Date | null) {
+export function assertSalesStageFields(card: StageCard, target: SalesStage, reason?: string) {
   if (target === "CLOSED_LOST") return;
   const fields: string[] = [];
   if (!salesStudentName(card)) fields.push("studentName");
@@ -102,8 +95,6 @@ export function assertSalesStageFields(card: StageCard, target: SalesStage, reas
   if (!card.phoneNumber || !normalizePhoneNumber(card.phoneNumber)) fields.push("phone");
   if (!card.inquiryType) fields.push("inquiryType");
   if (!card.source) fields.push("source");
-  if (!card.originalSourceText?.trim()) fields.push("originalSourceText");
-  if (target === "CONSULTATION_SCHEDULED" && !consultationDate) fields.push("consultationDate");
   if ((card.salesStage === "CLOSED_LOST" || card.status === "REJECTED") && !reason?.trim()) fields.push("reason");
   if (fields.length) {
     throw new ConflictException({

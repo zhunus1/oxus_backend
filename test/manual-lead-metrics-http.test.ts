@@ -189,9 +189,9 @@ test("quick create assigns the creator and validates working stage fields", asyn
     assert.equal(result.assignedSalesManagerId, managerId);
     assert.equal(result.status, "NEW");
   }
-  assert.deepEqual((await create({ ...full, salesStage: "CONSULTATION_SCHEDULED" }).expect(409)).body.fields, ["consultationDate"]);
+  assert.equal((await create({ ...full, salesStage: "CONSULTATION_SCHEDULED" }).expect(409)).body.code, "CONSULTATION_BOOKING_REQUIRED");
   const consultationDate = new Date(Date.now() + 3600_000).toISOString();
-  assert.equal((await create({ ...full, salesStage: "CONSULTATION_SCHEDULED", consultationDate }).expect(201)).body.lead.consultationDate, consultationDate);
+  assert.equal((await create({ ...full, salesStage: "CONSULTATION_SCHEDULED", consultationDate }).expect(409)).body.code, "CONSULTATION_BOOKING_REQUIRED");
   assert.equal((await create({ ...contact, salesStage: "CLOSED_LOST" }).expect(201)).body.lead.status, "REJECTED");
 });
 
@@ -242,7 +242,7 @@ test("repeat inquiries link to the same sale by student, year and service, inclu
   assert.equal(detail.submissions.length, 1);
   assert.equal(detail.repeatInquiries.length, 2);
   assert(detail.repeatInquiries.some((submission: { rawPayload: { email?: string } }) => submission.rawPayload.email === "updated@example.test"));
-  assert.deepEqual(await sales.findVisibleDetail(leadId, otherManagerId), detail);
+  assert.equal(await sales.findVisibleDetail(leadId, otherManagerId), null);
   const { data } = await sales.list(managerId, { search: `${leadId}`, page: 1, limit: 10 });
   const row = data.find((item: { id: number }) => item.id === leadId);
   assert.equal(row.city, "Алматы");

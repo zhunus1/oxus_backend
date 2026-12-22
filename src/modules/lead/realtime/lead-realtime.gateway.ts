@@ -6,7 +6,7 @@ import { Namespace, Socket } from "socket.io";
 import { PrismaService } from "src/database/prisma.service";
 import { resolveUserIdFromJwtPayload } from "src/modules/admin/auth/jwt-user-id.util";
 import { validateCorsOrigin } from "src/configs/cors-origin";
-import { LEAD_PERMISSION, SALES_DIRECTOR_ROLE, SALES_MANAGER_ROLE } from "../domain/lead.constants";
+import { LEAD_PERMISSION, COMPANY_DIRECTOR_ROLE, SALES_DIRECTOR_ROLE, SALES_MANAGER_ROLE } from "../domain/lead.constants";
 import type { NotificationLog } from "generated/prisma/client";
 import { LEAD_BRIEF_OVERDUE, LEAD_PAYMENT_OVERDUE, LEAD_RESPONSIBLE_ASSIGNED, LEAD_WAZZUP_INBOUND, notificationPayload } from "../domain/notification-payload";
 
@@ -18,13 +18,8 @@ const socketAccess = {
   },
 } as const;
 
-function canUseCrmSocket(user: { deletedAt: Date | null; role: { code: string; deletedAt: Date | null; permissions: { code: string }[] } }) {
-  if (user.deletedAt || user.role.deletedAt) return false;
-  const permissions = user.role.permissions.map(permission => permission.code);
-  if (user.role.code === SALES_DIRECTOR_ROLE) return permissions.includes(LEAD_PERMISSION.READ_SLA);
-  if (user.role.code === SALES_MANAGER_ROLE) return permissions.includes(LEAD_PERMISSION.READ_UNASSIGNED);
-  return user.role.code === "EXPERT" && permissions.includes(LEAD_PERMISSION.RESPOND_EXPERT_CALL);
-}
+const BOARD_ROOM = "sales:all-deals";
+type SocketUser = { deletedAt: Date | null; role: { code: string; deletedAt: Date | null; permissions: { code: string }[] } };
 
 /** Authenticates Sales and Expert sockets and emits CRM changes to role-specific user rooms. */
 @WebSocketGateway({
@@ -43,6 +38,18 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
     private readonly prisma: PrismaService,
   ) {}
 
+  private rooms(userId: number, user: SocketUser): string[] {
+    if (user.deletedAt || user.role.deletedAt) return [];
+    const { code, permissions } = user.role;
+    const has = (permission: string) => permissions.some(p => p.code === permission);
+    if (code === SALES_MANAGER_ROLE && has(LEAD_PERMISSION.READ_UNASSIGNED)) return [UNASSIGNED_ROOM, this.salesManagerRoom(userId)];
+    if (code === "EXPERT" && has(LEAD_PERMISSION.RESPOND_EXPERT_CALL)) return [this.expertRoom(userId)];
+    const rooms: string[] = [];
+    if (code === SALES_DIRECTOR_ROLE && has(LEAD_PERMISSION.READ_SLA)) rooms.push(this.directorRoom(userId));
+    if (code === "ADMIN" || ([SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE].includes(code) && has(LEAD_PERMISSION.READ_REPORTS))) rooms.push(BOARD_ROOM);
+    return rooms;
+  }
+
   /** Joins the revocation room before reading permissions, closing the block-versus-handshake race. */
   async handleConnection(client: Socket) {
     try {
@@ -60,7 +67,8 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
         where: { id: userId },
         select: socketAccess,
       });
-      if (!user || !canUseCrmSocket(user)) {
+      const rooms = user ? this.rooms(userId, user) : [];
+      if (!user || !rooms.length) {
         return client.disconnect(true);
       }
 
@@ -68,15 +76,11 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
       client.data.userId = userId;
       client.data.roleCode = user.role.code;
 
-      if (user.role.code === SALES_MANAGER_ROLE) {
-        await client.join(UNASSIGNED_ROOM);
+      for (const room of rooms) {
         if (!client.connected) return;
-        await client.join(this.salesManagerRoom(userId));
-      } else if (user.role.code === SALES_DIRECTOR_ROLE) {
-        await client.join(this.directorRoom(userId));
-      } else {
-        await client.join(this.expertRoom(userId));
+        await client.join(room);
       }
+      client.data.salesRooms = rooms.join(",");
       if (!client.connected) return;
       const timer = setTimeout(() => client.disconnect(true), Math.min(expiresAt - Date.now(), 2_147_483_647));
       timer.unref();
@@ -113,7 +117,8 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
         const byId = new Map(users.map(user => [user.id, user]));
         for (const session of batch) {
           const user = byId.get(session.client.data.userId);
-          if (!user || !canUseCrmSocket(user) || user.role.code !== session.client.data.roleCode || session.expiresAt <= Date.now()) session.client.disconnect(true);
+          if (!user || this.rooms(user.id, user).join(",") !== session.client.data.salesRooms || user.role.code !== session.client.data.roleCode || session.expiresAt <= Date.now())
+            session.client.disconnect(true);
         }
       } catch {
         this.logger.warn("Could not revalidate CRM sessions; disconnecting affected sockets");
@@ -137,20 +142,22 @@ export class LeadRealtimeGateway implements OnModuleDestroy {
   }
 
   emitLeadCreated(lead: { id: number }) {
-    this.server?.to(UNASSIGNED_ROOM).emit("lead.created", { id: lead.id });
-    this.server?.to(UNASSIGNED_ROOM).emit("lead.summary.updated", { reason: "lead.created" });
+    this.server?.to([UNASSIGNED_ROOM, BOARD_ROOM]).emit("lead.created", { id: lead.id });
+    this.server?.to([UNASSIGNED_ROOM, BOARD_ROOM]).emit("lead.summary.updated", { reason: "lead.created" });
   }
 
   emitLeadAccepted(leadId: number, managerId: number, lead: { id: number }) {
-    this.server?.to(UNASSIGNED_ROOM).emit("lead.accepted", { leadId, acceptedByUserId: managerId });
+    this.server?.to([UNASSIGNED_ROOM, BOARD_ROOM]).emit("lead.accepted", { leadId, acceptedByUserId: managerId });
     this.server?.to(this.salesManagerRoom(managerId)).emit("lead.updated", { id: lead.id });
-    this.server?.to(UNASSIGNED_ROOM).emit("lead.summary.updated", { reason: "lead.accepted" });
+    this.server?.to([UNASSIGNED_ROOM, BOARD_ROOM]).emit("lead.summary.updated", { reason: "lead.accepted" });
   }
 
-  emitLeadUpdated(managerId: number, lead: { id: number }) {
+  emitLeadUpdated(managerId: number, lead: { id: number }, queueChanged = false) {
     // The owner can change between a publisher's commit and dispatch. The client reads current details through REST.
-    this.server?.to(this.salesManagerRoom(managerId)).emit("lead.updated", { id: lead.id });
-    this.server?.to(this.salesManagerRoom(managerId)).emit("lead.summary.updated", { reason: "lead.updated" });
+    this.server?.to([this.salesManagerRoom(managerId), BOARD_ROOM]).emit("lead.updated", { id: lead.id });
+    const rooms = [this.salesManagerRoom(managerId), BOARD_ROOM];
+    if (queueChanged) rooms.push(UNASSIGNED_ROOM);
+    this.server?.to(rooms).emit("lead.summary.updated", { reason: "lead.updated" });
   }
 
   emitExpertCallRequested(expertUserId: number, call: unknown) {

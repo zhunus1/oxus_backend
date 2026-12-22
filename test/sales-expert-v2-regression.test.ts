@@ -616,7 +616,7 @@ test("Sales review: summary preserves queue visibility with one grouped query", 
   });
   await prisma.lead.createMany({ data: [{ status: "NEW" }, { status: "RECALL" }] });
   const summary = await sales.summary(owner.id);
-  for (const status of statuses) assert.equal(summary[status], baseline[status] + (status === "NEW" ? 3 : 2), status);
+  for (const status of statuses) assert.equal(summary[status], baseline[status] + (status === "NEW" ? 2 : 1), status);
 });
 
 test("Sales review: numeric phone searches cannot overflow a PostgreSQL lead ID", async () => {

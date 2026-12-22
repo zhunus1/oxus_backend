@@ -88,11 +88,11 @@ describe("SalesLeadService", () => {
     findOwnedById.mockResolvedValue({ id: 8 });
     const lead = { id: 8, callbackReason: "FOLLOW_UP" };
     const callback = { id: 4, reason: "FOLLOW_UP" };
-    updateCallback.mockResolvedValue({ kind: "updated", lead, callback, notification: null });
+    updateCallback.mockResolvedValue({ kind: "updated", lead, callback, notification: null, queueChanged: false });
 
     await expect(service.updateCallback(17, 8, 4, { reason: "FOLLOW_UP" })).resolves.toEqual({ lead, callback });
     expect(updateCallback).toHaveBeenCalledWith(4, 8, 17, expect.objectContaining({ reason: "FOLLOW_UP" }));
-    expect(emitLeadUpdated).toHaveBeenCalledWith(17, lead);
+    expect(emitLeadUpdated).toHaveBeenCalledWith(17, lead, false);
     expect(schedule).not.toHaveBeenCalled();
   });
 

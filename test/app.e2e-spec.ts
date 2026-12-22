@@ -11,10 +11,12 @@ import { PrismaService } from "../src/database/prisma.service";
 import { JwtService } from "@nestjs/jwt";
 import { randomUUID } from "node:crypto";
 import axios from "axios";
+import type { Request, Response, NextFunction } from "express";
 
 describe("Application (e2e)", () => {
   let app: INestApplication<App>;
   let moduleFixture: TestingModule;
+  const instanceId = randomUUID();
 
   beforeAll(async () => {
     moduleFixture = await Test.createTestingModule({
@@ -23,6 +25,10 @@ describe("Application (e2e)", () => {
 
     app = moduleFixture.createNestApplication();
     app.setGlobalPrefix("api/v1");
+    app.use("/api/v1/health", (_req: Request, res: Response, next: NextFunction) => {
+      res.setHeader("X-E2E-Instance", instanceId);
+      next();
+    });
     await app.init();
   }, 30_000);
 
@@ -32,7 +38,16 @@ describe("Application (e2e)", () => {
   });
 
   it("GET /api/v1/health checks the real PostgreSQL connection", async () => {
-    const response = await request(app.getHttpServer()).get("/api/v1/health").expect(200).expect("Content-Type", /json/);
+    const probe = request(app.getHttpServer()).get("/api/v1/health");
+    const response = await probe
+      .expect(res => {
+        if (res.status !== 200 || res.headers["x-e2e-instance"] !== instanceId) {
+          throw new Error(
+            `Health ${probe.url} returned ${res.status}; expected instance ${instanceId}, received ${res.headers["x-e2e-instance"] ?? "unknown"}; type ${res.type}; body ${res.text?.slice(0, 512)}`,
+          );
+        }
+      })
+      .expect("Content-Type", /json/);
     expect(response.body).toEqual({
       status: "ok",
       info: { database: { status: "up" } },

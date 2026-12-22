@@ -137,7 +137,10 @@ describe("SalesLeadRepository visibility and acceptance", () => {
       expect.objectContaining({
         where: expect.objectContaining({
           id: { in: [8, 10] },
-          OR: [{ assignedSalesManagerId: { not: null } }, expect.objectContaining({ assignedSalesManagerId: null, status: LeadStatus.NEW })],
+          OR: [
+            { assignedSalesManagerId: 17 },
+            { OR: [{ salesStage: "UNPROCESSED" }, expect.objectContaining({ salesStage: null, assignedSalesManagerId: null, status: LeadStatus.NEW })] },
+          ],
         }),
       }),
     );
@@ -203,7 +206,7 @@ describe("SalesLeadRepository visibility and acceptance", () => {
         data: { status: LeadStatus.NEW },
       }),
     );
-    expect(result).toEqual({ kind: "updated", callback, notification: null, lead });
+    expect(result).toEqual({ kind: "updated", callback, notification: null, lead, queueChanged: false });
   });
 
   it.each(["Әлия", null])("saves localizable name %s when creating and rescheduling a reminder", async displayName => {

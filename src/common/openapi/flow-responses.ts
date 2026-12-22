@@ -360,6 +360,7 @@ export const salesDealResponse: SchemaObject = {
 export const salesStageConflictResponse: SchemaObject = {
   oneOf: [
     object({ code: { type: "string", enum: ["LEAD_STAGE_FIELDS_REQUIRED"] }, message: str, targetStage: { type: "string", enum: Object.values(SalesStage) }, fields: array(str) }),
+    object({ code: { type: "string", enum: ["CONSULTATION_BOOKING_REQUIRED"] }, message: str }),
     object({ code: { type: "string", enum: ["NO_ANSWER_CYCLE_INCOMPLETE"] }, message: str }),
     object({ statusCode: { type: "integer", enum: [409] }, error: str, message: str }),
   ],

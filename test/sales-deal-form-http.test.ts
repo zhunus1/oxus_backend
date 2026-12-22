@@ -319,7 +319,7 @@ test("source catalogue includes all design choices; inactive choices are rejecte
 
 test("Task 01 ownership and director read-only access apply to the new form fields", async () => {
   const id = (await create(quick({ studentName: "Алмат" })).expect(201)).body.lead.id;
-  await http(otherManager, "get", `/sales/leads/${id}`).expect(200);
+  await http(otherManager, "get", `/sales/leads/${id}`).expect(404);
   await http(otherManager, "patch", `/sales/leads/${id}`).send({ phone: "+77007654321" }).expect(404);
   await http(director, "get", `/sales/leads/${id}`).expect(200);
   await http(director, "patch", `/sales/leads/${id}`).send({ dealName: "Unauthorized" }).expect(403);

@@ -62,9 +62,12 @@ export class SalesCommentController {
   }
 
   @Get("comments/:commentId/attachments/:attachmentId/download")
-  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "EXPERT")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS, LEAD_PERMISSION.RESPOND_EXPERT_CALL)
-  @ApiOperation({ summary: "Download an attachment after checking current deal access; private keys are never returned" })
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "EXPERT", "ADMIN")
+  @Permissions() // Download authorizes the current reader against the deal in SalesCommentService.
+  @ApiOperation({
+    summary: "Download a comment attachment",
+    description: "Checks current read access to this deal, including ADMIN. Attachment downloads do not grant write access.",
+  })
   @ApiProduces("application/pdf", "image/jpeg", "image/png", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
   @ApiOkResponse({ schema: { type: "string", format: "binary" } })
   download(

@@ -1,14 +1,14 @@
 import { salesCreateDealResponse } from "src/common/openapi/flow-responses";
 import { SalesLeadService } from "../service/sales-lead.service";
 import { Body, Controller, Delete, Get, Param, ParseIntPipe, ParseUUIDPipe, Patch, Post, Query, Req, UseGuards } from "@nestjs/common";
-import { ApiBearerAuth, ApiCreatedResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
+import { ApiBearerAuth, ApiConflictResponse, ApiCreatedResponse, ApiOperation, ApiTags } from "@nestjs/swagger";
 import type { UserRequest } from "src/modules/admin/auth/api/dtos/user-request";
 import { JwtAuthGuard } from "src/modules/admin/auth/rbac/auth.guard";
 import { Permissions } from "src/modules/admin/auth/rbac/permissions.decorator";
 import { Roles } from "src/modules/admin/auth/rbac/roles.decorator";
 import { RolesGuard } from "src/modules/admin/auth/rbac/roles.guard";
 import { GetAvailableSlotsDto } from "src/modules/expert-schedule/api/dto/get-available-slots.dto";
-import { LEAD_PERMISSION, SALES_MANAGER_ROLE } from "../domain/lead.constants";
+import { LEAD_PERMISSION, COMPANY_DIRECTOR_ROLE, SALES_DIRECTOR_ROLE, SALES_MANAGER_ROLE } from "../domain/lead.constants";
 import { salesQueuePreview } from "../domain/sales-lead-display";
 import { CalculatorQuestionnaireService } from "../service/calculator-questionnaire.service";
 import { ManualLeadV2Service } from "../service/manual-lead-v2.service";
@@ -39,7 +39,7 @@ export class SalesV2Controller {
   ) {}
   /** Returns status counts and combines online and office consultations into the design card. */
   @Get("leads/summary")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "ADMIN")
   async summary(@Req() req: UserRequest) {
     const counts = await this.sales.summary(req.user.id);
     return { counts, cards: { newLeads: counts.NEW, consultations: counts.CALL_SCHEDULED + counts.OFFICE_INVITED, callbacks: counts.RECALL, rejected: counts.REJECTED } };
@@ -70,12 +70,13 @@ export class SalesV2Controller {
   @ApiOperation({
     summary: "Create a manual lead",
     description:
-      "Provide phone or email. A manual deal is assigned to the caller on any initial stage. Working stages beyond ASSIGNED require the saved card fields; CONSULTATION_SCHEDULED also requires consultationDate. CLOSED_LOST permits incomplete data. Pass reservedLeadId to use a previously reserved number. decisionParticipants may be added during creation or on the lead later. Repeated inquiries for an identified student, admission year and service are recorded on the existing sale. If providing frontend questionnaire results, send score, percent and universities together.",
+      "Provide phone or email. A manual deal is assigned to the caller on the selected initial stage. Working stages beyond ASSIGNED require the saved card fields; create the deal before booking an expert slot via meeting-preview and meetings. Direct creation in CONSULTATION_SCHEDULED returns 409 CONSULTATION_BOOKING_REQUIRED. CLOSED_LOST permits incomplete data. Pass reservedLeadId to use a previously reserved number. decisionParticipants may be added during creation or on the lead later. Repeated inquiries for an identified student, admission year and service are recorded on the existing sale. If providing frontend questionnaire results, send score, percent and universities together.",
   })
   @ApiCreatedResponse({
     schema: salesCreateDealResponse,
     description: "Returns { created: true, lead } with the caller's deal. A repeat returns { created: false }, with the existing lead ID only for its owner.",
   })
+  @ApiConflictResponse({ description: "CONSULTATION_BOOKING_REQUIRED for direct creation in CONSULTATION_SCHEDULED, or invalid stage fields / reservation." })
   async create(@Req() req: UserRequest, @Body() dto: CreateManualLeadV2Dto) {
     const result = await this.manual.create(req.user.id, dto);
     if (!result.created) {

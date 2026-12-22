@@ -1082,7 +1082,7 @@ test("correcting consultations preserves other held calls and falls back to a va
   const correct = (callId: number, outcome: "RESCHEDULED" | "CANCELLED", reason: string) =>
     http(director.id, "post", `/sales/leads/${leadId}/consultations/${callId}/correct-outcome`).send({ outcome, reason }).expect(200);
   assert.equal((await correct(first.id, "RESCHEDULED", "Встречу перенесли")).body.salesStage, "CONSULTATION_COMPLETED");
-  await prisma.leadExpertCall.create({
+  const nextCall = await prisma.leadExpertCall.create({
     data: {
       leadId,
       expertUserId: expert,
@@ -1095,10 +1095,42 @@ test("correcting consultations preserves other held calls and falls back to a va
   const corrected = await correct(second.id, "CANCELLED", "Старую запись отменили");
   assert.equal(corrected.body.call.status, "CANCELLED");
   assert.equal(corrected.body.salesStage, "CONSULTATION_SCHEDULED");
+  const leadAfter = await prisma.lead.findUniqueOrThrow({ where: { id: leadId } });
+  assert.equal(leadAfter.consultationDate?.toISOString(), nextCall.startTime.toISOString());
+  const transition = await prisma.leadActivity.findFirstOrThrow({ where: { leadId, type: "LEAD_SALES_STAGE_CHANGED" }, orderBy: { id: "desc" } });
+  assert.deepEqual((transition.metadata as any).evidence, {
+    callId: nextCall.id,
+    consultationDate: nextCall.startTime.toISOString(),
+    correctedCallId: second.id,
+    outcome: "CANCELLED",
+  });
   const page = await http(director.id, "get", `/sales/leads/${leadId}/consultations?page=2&limit=1`).expect(200);
   assert.deepEqual(page.body.meta, { page: 2, limit: 1, total: 3, totalPages: 3 });
   assert.equal(page.body.data[0].id, second.id);
   assert.equal(await prisma.leadTask.count({ where: { leadId } }), 0);
+});
+
+test("correcting the last held consultation with an expired booking requires rebooking", async () => {
+  const director = await user("SALES_DIRECTOR");
+  const { lead } = await fixture();
+  const original = await prisma.leadExpertCall.findFirstOrThrow({ where: { leadId: lead.id } });
+  await prisma.lead.update({ where: { id: lead.id }, data: { salesStage: "CONSULTATION_COMPLETED", assignedSalesManagerId: manager, consultationDate: original.startTime } });
+  await prisma.leadExpertCall.create({
+    data: {
+      leadId: lead.id,
+      expertUserId: expert,
+      salesManagerId: manager,
+      status: "CONFIRMED",
+      startTime: new Date(Date.now() - 7200000),
+      endTime: new Date(Date.now() - 3600000),
+    },
+  });
+  const result = await http(director.id, "post", `/sales/leads/${lead.id}/consultations/${original.id}/correct-outcome`)
+    .send({ outcome: "CANCELLED", reason: "Отмена" })
+    .expect(200);
+  assert.notEqual(result.body.salesStage, "CONSULTATION_SCHEDULED");
+  assert.equal((await prisma.lead.findUniqueOrThrow({ where: { id: lead.id } })).consultationDate, null);
+  assert.equal(await prisma.leadTask.count({ where: { expertCallId: original.id, automationKey: { endsWith: ":REBOOK" } } }), 1);
 });
 
 test("Sales Director assigns a preparer and only the current assignee can prepare the agreed contract", async () => {

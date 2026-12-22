@@ -285,7 +285,6 @@ test("manual lead writes expose optional frontend metrics while preview keeps it
     "SCHOOL_BASE",
     "NO_ANSWER",
     "IN_PROGRESS",
-    "CONSULTATION_SCHEDULED",
     "CONSULTATION_COMPLETED",
     "POTENTIAL_CLIENT",
     "CLOSED_LOST",
@@ -342,9 +341,15 @@ test("Sales documents the commercial stage move separately from profile edits", 
   const conflicts = schema("/sales/leads/{id}/stage", "patch", "409").oneOf;
   assert.deepEqual(conflicts[0].required, ["code", "message", "targetStage", "fields"]);
   assert.equal(conflicts[0].properties.fields.items.type, "string");
-  assert.deepEqual(conflicts[1].properties.code.enum, ["NO_ANSWER_CYCLE_INCOMPLETE"]);
-  assert.deepEqual(conflicts[2].properties.statusCode.enum, [409]);
+  assert(!JSON.stringify(schema("/sales/leads/{id}/activities")).includes('"required":[]'));
+  assert.deepEqual(conflicts[1].properties.code.enum, ["CONSULTATION_BOOKING_REQUIRED"]);
+  assert.deepEqual(conflicts[2].properties.code.enum, ["NO_ANSWER_CYCLE_INCOMPLETE"]);
+  assert.deepEqual(conflicts[3].properties.statusCode.enum, [409]);
   const dto = doc.components.schemas.ChangeSalesStageDto;
+  assert.ok(dto.properties.salesStage.enum.includes("CONSULTATION_SCHEDULED"));
+  const stageEvent = schema("/sales/leads/{id}/activities").properties.data.items.oneOf.find((event: any) => event.properties.type.enum.includes("LEAD_SALES_STAGE_CHANGED"));
+  assert.deepEqual(stageEvent.properties.entityId.oneOf, [{ type: "integer", nullable: true }, { type: "string" }]);
+  assert.equal(stageEvent.properties.data.properties.callId.type, "integer");
   assert.deepEqual(dto.required, ["salesStage"]);
   assert.equal(dto.properties.expectedStage.nullable, true);
   assert.ok(dto.properties.salesStage.enum.includes("IN_PROGRESS"));

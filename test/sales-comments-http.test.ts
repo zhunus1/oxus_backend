@@ -62,7 +62,7 @@ client.send = async (command: any, options?: any) => {
 const realtime = { emitLeadUpdated() {}, emitExpertLeadUpdated() {}, emitNotification() {} };
 const repo = new SalesLeadRepository(db);
 const comments = new SalesCommentService(db, repo, storage, realtime);
-let app: INestApplication, manager: number, other: number, director: number, company: number, expert: number;
+let app: INestApplication, manager: number, other: number, director: number, company: number, expert: number, admin: number;
 const jwt = new JwtService(),
   secret = randomUUID(),
   oldSecret = process.env.JWT_SECRET;
@@ -91,7 +91,15 @@ before(async () => {
   await db.role.update({ where: { code: "EXPERT" }, data: { permissions: { connect: { code: "EXPERT_LEAD_CALLS_RESPOND" } } } });
   const user = async (code: string) =>
     (await db.user.create({ data: { firstname: "Comment", lastname: "Fixture", email: `${randomUUID()}@example.test`, password: "unused", role: { connect: { code } } } })).id;
-  [manager, other, director, company, expert] = await Promise.all([user("SALES_MANAGER"), user("SALES_MANAGER"), user("SALES_DIRECTOR"), user("COMPANY_DIRECTOR"), user("EXPERT")]);
+  await db.role.upsert({ where: { code: "ADMIN" }, create: { code: "ADMIN", name: "Admin" }, update: {} });
+  [manager, other, director, company, expert, admin] = await Promise.all([
+    user("SALES_MANAGER"),
+    user("SALES_MANAGER"),
+    user("SALES_DIRECTOR"),
+    user("COMPANY_DIRECTOR"),
+    user("EXPERT"),
+    user("ADMIN"),
+  ]);
   const module = await Test.createTestingModule({
     controllers: [SalesLeadController, SalesResponsibleController, SalesCommentController],
     providers: [
@@ -340,7 +348,7 @@ test("foreign managers, the common pool and ID substitution cannot read, publish
   const comment = (await attach(post(lead.id, "Private")).expect(201)).body,
     attachment = comment.metadata.attachments[0];
   await post(lead.id, "Denied", randomUUID(), other).expect(404);
-  assert(!(await history(lead.id, other).expect(200)).body.data.some((e: any) => e.activityId === comment.id));
+  await history(lead.id, other).expect(404);
   await pin(lead.id, comment.id, true, other).expect(404);
   await pin(foreign.id, comment.id, true).expect(404);
   await download(lead.id, comment.id, attachment.id, other).expect(404);
@@ -353,10 +361,10 @@ test("foreign managers, the common pool and ID substitution cannot read, publish
   assert(!JSON.stringify(preview).includes("Private"));
 });
 
-test("directors read safely without commercial mutation rights; the assigned expert also receives safe metadata", async () => {
+test("administrators and directors read safely without commercial mutation rights; the assigned expert also receives safe metadata", async () => {
   const lead = await newLead(),
     comment = (await attach(post(lead.id, "Managers only write")).expect(201)).body;
-  for (const actor of [director, company, expert]) {
+  for (const actor of [director, company, expert, admin]) {
     assert((await history(lead.id, actor).expect(200)).body.data.some((row: any) => row.activityId === comment.id));
     await download(lead.id, comment.id, comment.metadata.attachments[0].id, actor).expect(200);
     await post(lead.id, "Denied", randomUUID(), actor).expect(403);
@@ -368,7 +376,7 @@ test("reassignment revokes the former owner's attachment access and preserves th
   const lead = await newLead(),
     comment = (await attach(post(lead.id, "Before transfer")).expect(201)).body;
   await api(director, "patch", `/sales/leads/${lead.id}/responsible`).send({ requestId: randomUUID(), expectedManagerId: manager, managerId: other }).expect(200);
-  assert(!(await history(lead.id).expect(200)).body.data.some((e: any) => e.activityId === comment.id));
+  await history(lead.id).expect(404);
   await download(lead.id, comment.id, comment.metadata.attachments[0].id).expect(404);
   const transferred = (await history(lead.id, other).expect(200)).body.data.find((row: any) => row.activityId === comment.id);
   assert.equal(transferred.actor.id, manager);

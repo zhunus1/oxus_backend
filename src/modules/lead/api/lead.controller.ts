@@ -27,8 +27,7 @@ export class LeadController {
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles("EXPERT", SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE)
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.RESPOND_EXPERT_CALL, LEAD_PERMISSION.READ_REPORTS)
+  @Roles("EXPERT", SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "ADMIN")
   @Get()
   @ApiOperation({ summary: "List legacy inquiries accessible to the current commercial user" })
   @ApiResponse({ status: 200, description: "List of all leads" })

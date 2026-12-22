@@ -18,7 +18,7 @@ import { UpdateLeadExpertCallDto } from "../api/dto/sales/update-lead-expert-cal
 import { LEAD_ACTIVITY, PRIMARY_LEAD_SUBMISSIONS } from "../domain/lead.constants";
 import { LeadRealtimeGateway } from "../realtime/lead-realtime.gateway";
 import { PreviewLeadMeetingDto } from "../api/dto/sales/sales-v2.dto";
-import { assertLeadBookingTime, expertReservedUntil, isShortNotice, SALES_RESERVATION_MS } from "../domain/lead-booking";
+import { activeBookingExpert, assertLeadBookingTime, expertReservedUntil, isShortNotice, SALES_RESERVATION_MS } from "../domain/lead-booking";
 import { assertLeadBookingQualification } from "../domain/lead-booking-qualification";
 import { overlappingLeadCalls } from "../domain/lead-call-reservation";
 import { scheduleLeadCallNotifications } from "../domain/lead-call-notifications";
@@ -80,7 +80,7 @@ export class LeadExpertCallService {
         include: bookingLeadInclude,
       }),
       this.prisma.user.findFirst({
-        where: { id: dto.expertUserId, role: { code: "EXPERT" }, deletedAt: null, consultantProfile: { isActive: true } },
+        where: { id: dto.expertUserId, ...activeBookingExpert },
         select: { firstname: true, lastname: true, timezone: true, consultantProfile: { select: { id: true } } },
       }),
     ]);
@@ -182,6 +182,7 @@ export class LeadExpertCallService {
         throw new ConflictException("The deal is closed for booking");
       }
       assertLeadBookingQualification(lead, lead.submissions[0]);
+      let previousSlot: { startTime: Date; endTime: Date } | undefined;
       if (booking) {
         // Saving and cancelling a preview must serialize on the same invitation.
         await tx.$queryRaw`SELECT "id" FROM "LeadMeetingInvitation" WHERE "id" = ${booking.invitationId} FOR UPDATE`;
@@ -189,14 +190,14 @@ export class LeadExpertCallService {
           where: { id: booking.invitationId, leadId, salesManagerId: managerId, cancelledAt: null, expiresAt: { gt: new Date() }, call: null },
         });
         if (!invitation) throw new ConflictException("Invitation is no longer available");
-        if (booking.replacesCallId) await this.assertReplacementAvailable(tx, leadId, booking.replacesCallId);
+        if (booking.replacesCallId) previousSlot = await this.assertReplacementAvailable(tx, leadId, booking.replacesCallId);
       }
 
       const expert = await tx.user.findFirst({
-        where: { id: dto.expertUserId, deletedAt: null, role: { code: "EXPERT" } },
+        where: { id: dto.expertUserId, ...activeBookingExpert },
         include: { consultantProfile: true },
       });
-      if (!expert?.consultantProfile || (booking && !expert.consultantProfile.isActive)) throw new NotFoundException("Expert not found");
+      if (!expert?.consultantProfile) throw new NotFoundException("Expert not found");
       if (booking?.format === "OFFICE") assertLeadOfficeCity(lead.submissions?.[0], booking.officeCode!, lead.cityOverride);
       if (booking) assertLeadBookingTime(startTime, endTime, expert.timezone);
 
@@ -205,7 +206,8 @@ export class LeadExpertCallService {
       await this.assertSlotAvailable(tx, expert.id, expert.consultantProfile.id, startTime, reservedUntil ?? endTime);
       const now = new Date();
       if (booking && startTime <= now) throw new ConflictException("This consultation time has already passed");
-      const shortNotice = !!booking && isShortNotice(startTime, now);
+      const shortNotice = isShortNotice(startTime, now);
+      if (shortNotice && !booking) throw new ConflictException("Use the preview flow for short-notice bookings");
 
       const existing = await tx.leadExpertCall.findFirst({
         where: { leadId, status: { in: [LeadExpertCallStatus.REQUESTED, LeadExpertCallStatus.CONFIRMED] } },
@@ -228,7 +230,7 @@ export class LeadExpertCallService {
         where: { id: leadId },
         data: {
           ...leadStatusUpdate(lead.status, booking?.format === "OFFICE" ? LeadStatus.OFFICE_INVITED : LeadStatus.CALL_SCHEDULED),
-          ...(salesStage ? { salesStage } : {}),
+          ...(!shortNotice ? { salesStage, consultationDate: startTime } : {}),
           assignedExpertUserId: expert.id,
           expertStartedAt: null,
           ...(!shortNotice ? { callbackReason: null } : {}),
@@ -261,7 +263,8 @@ export class LeadExpertCallService {
         },
         include: leadCallInclude,
       });
-      if (salesStage) await recordSalesStageChange(tx, lead, managerId, salesStage, undefined, { callId: created.id, format: created.format });
+      if (salesStage)
+        await recordSalesStageChange(tx, lead, managerId, salesStage, undefined, { callId: created.id, format: created.format, consultationDate: startTime.toISOString() });
       await tx.leadActivity.create({
         data: {
           leadId,
@@ -273,6 +276,7 @@ export class LeadExpertCallService {
             startTime: startTime.toISOString(),
             endTime: endTime.toISOString(),
             replacesCallId: booking?.replacesCallId ?? null,
+            ...(previousSlot ? { previousStartTime: previousSlot.startTime.toISOString(), previousEndTime: previousSlot.endTime.toISOString() } : {}),
           },
         },
       });
@@ -291,13 +295,13 @@ export class LeadExpertCallService {
       });
       await scheduleLeadCallNotifications(tx, created);
       if (!shortNotice) await scheduleConsultationTasks(tx, created, now);
-      return { created, notification, previousExpertUserId: lead.assignedExpertUserId };
+      return { created, notification, previousExpertUserId: lead.assignedExpertUserId, queueChanged: lead.salesStage === "UNPROCESSED" };
     });
 
     if (call.previousExpertUserId && call.previousExpertUserId !== call.created.expertUserId) this.realtime.emitExpertLeadUpdated(call.previousExpertUserId, leadId);
     this.realtime.emitExpertCallRequested(call.created.expertUserId, call.created);
     this.realtime.emitNotification(call.created.expertUserId, call.notification);
-    this.realtime.emitLeadUpdated(managerId, call.created.lead);
+    this.realtime.emitLeadUpdated(managerId, call.created.lead, call.queueChanged);
     this.realtime.emitExpertLeadUpdated(call.created.expertUserId, leadId);
     await this.notifications?.schedule();
     return call.created;
@@ -341,7 +345,7 @@ export class LeadExpertCallService {
       isActive: true,
       user: {
         deletedAt: null,
-        role: { code: "EXPERT" },
+        role: activeBookingExpert.role,
         ...(query.search?.trim()
           ? {
               OR: [{ firstname: { contains: query.search.trim(), mode: "insensitive" as const } }, { lastname: { contains: query.search.trim(), mode: "insensitive" as const } }],
@@ -413,7 +417,7 @@ export class LeadExpertCallService {
           assertLeadBookingQualification(lead, lead.submissions[0]);
         }
         const expert = await tx.user.findFirst({
-          where: { id: expertUserId, deletedAt: null, role: { code: "EXPERT" } },
+          where: { id: expertUserId, ...activeBookingExpert },
           include: { consultantProfile: true },
         });
         if (!expert?.consultantProfile) throw new NotFoundException("Expert not found");
@@ -425,6 +429,7 @@ export class LeadExpertCallService {
         }
         await this.assertConfiguredSlot(tx, expert.id, expert.timezone, startTime, reservedUntil ?? endTime);
         await this.assertSlotAvailable(tx, expert.id, expert.consultantProfile.id, startTime, reservedUntil ?? endTime, callId);
+        if (revisionChanged && isShortNotice(startTime, new Date())) throw new ConflictException("Use the preview flow for short-notice bookings");
       }
 
       const updated = await tx.leadExpertCall.update({
@@ -439,7 +444,14 @@ export class LeadExpertCallService {
         include: leadCallInclude,
       });
 
-      if (expertUserId !== existing.expertUserId) await tx.lead.update({ where: { id: leadId }, data: { assignedExpertUserId: expertUserId, expertStartedAt: null } });
+      if (revisionChanged)
+        await tx.lead.update({
+          where: { id: leadId },
+          data: {
+            consultationDate: updated.startTime,
+            ...(expertUserId !== existing.expertUserId ? { assignedExpertUserId: expertUserId, expertStartedAt: null } : {}),
+          },
+        });
 
       await tx.leadActivity.create({
         data: {
@@ -491,7 +503,10 @@ export class LeadExpertCallService {
     }
     if (result.notification) this.realtime.emitNotification(result.updated.expertUserId, result.notification);
     this.realtime.emitExpertCallUpdated(result.updated.expertUserId, managerId, result.updated);
-    if (result.revisionChanged) await this.notifications?.schedule();
+    if (result.revisionChanged) {
+      this.realtime.emitLeadUpdated(managerId, { id: leadId });
+      await this.notifications?.schedule();
+    }
     return result.updated;
   }
 
@@ -509,7 +524,7 @@ export class LeadExpertCallService {
   async respond(expertUserId: number, callId: number, dto: RespondLeadExpertCallDto) {
     const result = await leadTransaction(this.prisma, async tx => {
       const call = await tx.leadExpertCall.findFirst({
-        where: { id: callId, expertUserId, lead: { assignedExpertUserId: expertUserId, deletedAt: null } },
+        where: { id: callId, expertUserId, lead: { assignedExpertUserId: expertUserId, deletedAt: null }, ...(dto.action === "confirm" && { expertUser: activeBookingExpert }) },
         include: { expertUser: { include: { consultantProfile: true } }, lead: true, invitation: true },
       });
       if (!call) throw new NotFoundException("Lead expert call not found");
@@ -520,9 +535,8 @@ export class LeadExpertCallService {
 
       if (dto.action === "confirm") {
         const consultantProfileId = call.expertUser.consultantProfile?.id;
-        if (!consultantProfileId) throw new NotFoundException("ConsultantProfile not found");
+        if (!consultantProfileId) throw new NotFoundException("Expert not found");
         if (call.shortNotice) {
-          if (!call.expertUser.consultantProfile?.isActive) throw new NotFoundException("Expert not found");
           await lockExpertBookings(tx, expertUserId);
           await this.assertConfiguredSlot(tx, expertUserId, call.expertUser.timezone, call.startTime, call.reservedUntil ?? call.endTime);
           await this.assertSlotAvailable(tx, expertUserId, consultantProfileId, call.startTime, call.reservedUntil ?? call.endTime, call.id);
@@ -554,8 +568,17 @@ export class LeadExpertCallService {
         });
         if (call.shortNotice) {
           const salesStage = bookingStage(call.lead);
-          updated.lead = await tx.lead.update({ where: { id: call.leadId }, data: { salesStage, callbackReason: null }, select: leadCallInclude.lead.select });
-          if (salesStage) await recordSalesStageChange(tx, call.lead, expertUserId, salesStage, undefined, { callId: call.id, format: call.format });
+          updated.lead = await tx.lead.update({
+            where: { id: call.leadId },
+            data: { salesStage, consultationDate: call.startTime, callbackReason: null },
+            select: leadCallInclude.lead.select,
+          });
+          if (salesStage)
+            await recordSalesStageChange(tx, call.lead, expertUserId, salesStage, undefined, {
+              callId: call.id,
+              format: call.format,
+              consultationDate: call.startTime.toISOString(),
+            });
           await this.retireCallbacks(tx, call.leadId, managerId, now);
           await scheduleConsultationTasks(tx, { ...updated, salesManagerId: managerId }, now);
         }
@@ -568,7 +591,7 @@ export class LeadExpertCallService {
           },
         });
         const notification = await this.createManagerNotification(tx, managerId, call.leadId, "CONFIRMED", call.id);
-        return { updated, notification };
+        return { updated, notification, queueChanged: call.lead.salesStage === "UNPROCESSED" };
       }
 
       const now = new Date();
@@ -600,13 +623,13 @@ export class LeadExpertCallService {
         },
       });
       const notification = await this.createManagerNotification(tx, managerId, call.leadId, "DECLINED", call.id);
-      return { updated, notification };
+      return { updated, notification, queueChanged: call.lead.salesStage === "UNPROCESSED" };
     });
 
     const managerId = result.notification.userId;
     this.realtime.emitExpertCallUpdated(expertUserId, managerId, result.updated);
     this.realtime.emitNotification(managerId, result.notification);
-    this.realtime.emitLeadUpdated(managerId, result.updated.lead);
+    this.realtime.emitLeadUpdated(managerId, result.updated.lead, result.queueChanged);
     this.realtime.emitExpertLeadUpdated(expertUserId, result.updated.leadId);
     if (dto.action === "confirm" && result.updated.shortNotice) await this.notifications?.schedule();
     return result.updated;
@@ -615,9 +638,10 @@ export class LeadExpertCallService {
   private async assertReplacementAvailable(db: Pick<Prisma.TransactionClient, "leadExpertCall">, leadId: number, callId: number) {
     const previous = await db.leadExpertCall.findFirst({
       where: { id: callId, leadId, outcome: "RESCHEDULED", status: "COMPLETED", replacementCall: null },
-      select: { id: true },
+      select: { startTime: true, endTime: true },
     });
     if (!previous) throw new ConflictException("The previous consultation must be marked rescheduled and have no replacement");
+    return previous;
   }
 
   private async checkMeetingParticipants(db: Pick<Prisma.TransactionClient, "leadExpertCall">, leadId: number, booking: CreateLeadExpertCallDto) {

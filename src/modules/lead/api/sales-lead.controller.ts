@@ -38,12 +38,11 @@ export class SalesLeadController {
   ) {}
 
   @Get("leads")
-  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE)
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "ADMIN")
   @ApiOperation({
     summary: "List deals visible to the current manager or commercial director",
     description:
-      "Filter by salesStage for a Kanban column and by city, branchCode or contactChannel for assigned deals. Assigned leads include profile fields, assignedSalesManager.avatarUrl (nullable), the earliest open task and task progress. Managers receive unassigned previews with only id, status, salesStage, title, dealName and createdAt. Sales and company directors with SALES_REPORTS_READ receive full deal data across owners.",
+      "Filter by salesStage for a Kanban column and by city, branchCode or contactChannel for assigned deals. Assigned leads include profile fields, assignedSalesManager.avatarUrl (nullable), the earliest open task and task progress. Managers see their own deals and receive shared UNPROCESSED previews with only id, status, salesStage, title, dealName and createdAt. Administrators and authorized sales and company directors receive full deal data across owners.",
   })
   @ApiOkResponse({ schema: salesDealListResponse })
   list(@Req() req: UserRequest, @Query() query: SalesLeadQueryDto) {
@@ -58,14 +57,14 @@ export class SalesLeadController {
   }
 
   @Get("leads/cities")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "ADMIN")
   @ApiOperation({ summary: "Count assigned leads by student city using the list filters, before pagination" })
   cities(@Req() req: UserRequest, @Query() query: SalesLeadFiltersDto) {
     return this.service.cities(req.user.id, query);
   }
 
   @Get("leads/summary")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "ADMIN")
   summary(@Req() req: UserRequest) {
     return this.service.summary(req.user.id);
   }
@@ -105,8 +104,7 @@ export class SalesLeadController {
   }
 
   @Get("leads/:id")
-  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE)
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "ADMIN")
   @ApiOperation({ summary: "Read an assigned deal or a shared queue preview. Authorized directors can read full queue cards." })
   @ApiOkResponse({ schema: salesVisibleDealResponse })
   detail(@Req() req: UserRequest, @Param("id", ParseIntPipe) id: number) {
@@ -126,7 +124,7 @@ export class SalesLeadController {
   @ApiOperation({
     summary: "Move an owned deal directly to a commercial stage",
     description:
-      "Save the required card fields first. For CONSULTATION_SCHEDULED pass consultationDate if not already recorded. CLOSED_LOST cancels open work and accepts incomplete cards. A manually selected stage does not record a booking, offer or payment.",
+      "Save the required card fields first. CONSULTATION_SCHEDULED requires an existing expert booking (confirmed for short notice). consultationDate, if supplied, must match the booked slot. A date alone returns 409 CONSULTATION_BOOKING_REQUIRED. originalSourceText is optional. CLOSED_LOST cancels open work and accepts incomplete cards. A manually selected stage does not record a booking, offer or payment.",
   })
   @ApiOkResponse({ schema: salesDealResponse })
   @ApiConflictResponse({ description: "Missing stage fields, incomplete explicit NO_ANSWER cycle, or stale/concurrent change.", schema: salesStageConflictResponse })
@@ -220,12 +218,11 @@ export class SalesLeadController {
   }
 
   @Get("leads/:id/activities")
-  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "EXPERT")
-  @Permissions(LEAD_PERMISSION.READ_UNASSIGNED, LEAD_PERMISSION.READ_REPORTS, LEAD_PERMISSION.RESPOND_EXPERT_CALL)
+  @Roles(SALES_MANAGER_ROLE, SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE, "EXPERT", "ADMIN")
   @ApiOperation({
     summary: "Read the unified deal timeline",
     description:
-      "Colleagues see general deal lifecycle events only. Pinned LeadActivity first, then actual event time descending with a unique ID tie-breaker. Pass nextCursor to load older events without repeats. Newer events appear after refresh; delayed events below the cursor can appear on later pages. A 409 after a pin/contact scope change requires a fresh first page. Wazzup and other protected sources retain their own access rules; unavailable sources are omitted. Only delivered reminders for the current user are shown. No events are persisted by this read.",
+      "Managers can read history only on their own deals. Pinned LeadActivity first, then actual event time descending with a unique ID tie-breaker. Pass nextCursor to load older events without repeats. Newer events appear after refresh; delayed events below the cursor can appear on later pages. A 409 after a pin/contact scope change requires a fresh first page. Wazzup and other protected sources retain their own access rules; unavailable sources are omitted. Only delivered reminders for the current user are shown. No events are persisted by this read.",
   })
   @ApiExtraModels(WazzupMessageDto)
   @ApiConflictResponse({ description: "Pins or contact history access scope changed; reload without cursor" })

@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from "@nestjs/comm
 import { PrismaService } from "src/database/prisma.service";
 import { GetAvailableSlotsDto } from "src/modules/expert-schedule/api/dto/get-available-slots.dto";
 import { getLocalDateParts, rangesOverlap } from "src/common/helpers/timezone";
-import { isShortNotice, splitLeadSlots } from "../domain/lead-booking";
+import { activeBookingExpert, isShortNotice, splitLeadSlots } from "../domain/lead-booking";
 import { overlappingLeadCalls } from "../domain/lead-call-reservation";
 import { expertDayWindows } from "src/common/calendar/expert-availability";
 import { loadExpertCalendar } from "src/common/calendar/staff-calendar.repository";
@@ -21,7 +21,7 @@ export class LeadAvailabilityService {
       throw new BadRequestException("Availability range must be valid and no longer than 62 days");
     }
     const expert = await this.prisma.user.findFirst({
-      where: { id: expertUserId, role: { code: "EXPERT" }, deletedAt: null, consultantProfile: { isActive: true } },
+      where: { id: expertUserId, ...activeBookingExpert },
       select: { timezone: true, consultantProfile: { select: { id: true } }, expertSchedules: true },
     });
     if (!expert?.consultantProfile) throw new NotFoundException("Expert not found");

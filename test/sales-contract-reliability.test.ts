@@ -286,7 +286,7 @@ for (const [role, permission] of [
   ["EXPERT", "EXPERT_LEAD_CALLS_RESPOND"],
   ["SALES_DIRECTOR", "SALES_SLA_REVIEW"],
 ]) {
-  test(`soft-deleted ${permission} revokes real WebSocket access on both servers`, async () => {
+  test(`soft-deleted ${permission} revokes the corresponding WebSocket rooms on both servers`, async () => {
     const target = await user(role);
     const connections = await Promise.all([connectSales(target.id, 0), connectSales(target.id, 1)]);
     assert(connections.every(({ socket }) => socket.connected));
@@ -295,7 +295,15 @@ for (const [role, permission] of [
       await Promise.all(gateways.map(gateway => gateway.revalidateSessions()));
       assert(connections.every(({ socket }) => !socket.connected));
       const denied = await Promise.all([connectSales(target.id, 0), connectSales(target.id, 1)]);
-      assert(denied.every(({ socket }) => !socket.connected));
+      if (role === "SALES_DIRECTOR") {
+        for (const { socket } of denied) {
+          assert(socket.connected);
+          assert(socket.rooms.has("sales:all-deals"));
+          assert(!socket.rooms.has(`sales:director:${target.id}`));
+        }
+      } else {
+        assert(denied.every(({ socket }) => !socket.connected));
+      }
       await prisma.permission.update({ where: { code: permission }, data: { deletedAt: null } });
       const restored = await connectSales(target.id, 1);
       assert(restored.socket.connected);

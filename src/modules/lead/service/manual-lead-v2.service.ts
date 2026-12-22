@@ -12,7 +12,7 @@ import { readFrontendLeadMetrics } from "../domain/lead-metrics";
 import { firstContactDueAt } from "../domain/first-contact-task";
 import { recordInitialAssignment } from "../domain/task-sla-notification";
 import { isContactRestricted } from "../domain/sales-contact-restriction";
-import { assertSalesStageFields, recordSalesStageChange } from "../domain/sales-stage-transition";
+import { assertSalesStageFields, consultationBookingRequired, recordSalesStageChange } from "../domain/sales-stage-transition";
 import { defaultDealName } from "../domain/sales-lead-display";
 
 /** Creates manual leads and stores versioned calculator answers separately from common lead fields. */
@@ -44,6 +44,7 @@ export class ManualLeadV2Service {
     const email = dto.email?.trim().toLowerCase();
     if (phoneNumber === null || (!phoneNumber && !email)) throw new BadRequestException("Provide a valid phone or email");
     const stage = dto.salesStage ?? "UNPROCESSED";
+    if (stage === "CONSULTATION_SCHEDULED") throw consultationBookingRequired();
     const isSchoolLead = dto.inquiryType === "SCHOOL_BASE" || (dto.inquiryType === undefined && stage === "SCHOOL_BASE");
     if (isSchoolLead && (!dto.schoolName || !(dto.studentName || dto.studentId || (dto.role === "student" && dto.name)))) {
       throw new BadRequestException("School base requires the school and the student's name or ID");
@@ -173,7 +174,7 @@ export class ManualLeadV2Service {
       );
       const card = await this.sales.findCreatedDetail(lead.id, managerId, tx);
       if (stage !== "UNPROCESSED" && stage !== "ASSIGNED") {
-        assertSalesStageFields(card, stage, undefined, consultationDate);
+        assertSalesStageFields(card, stage);
       }
       const restricted = await isContactRestricted(tx, lead);
       const task = !restricted && action ? await tx.leadTask.create({ data: { leadId: lead.id, assigneeId: managerId, contactTask: true, ...action } }) : null;
@@ -193,6 +194,7 @@ export class ManualLeadV2Service {
       if (reservationId !== undefined) await tx.salesLeadNumberReservation.update({ where: { id: reservationId }, data: { consumedLeadId: lead.id } });
       return { lead: task ? await this.sales.findCreatedDetail(lead.id, managerId, tx) : card, created: true as const };
     });
+    if (result.created && stage === "UNPROCESSED") this.realtime.emitLeadCreated(result.lead);
     if (result.lead.assignedSalesManagerId) {
       this.realtime.emitLeadUpdated(result.lead.assignedSalesManagerId, { id: result.lead.id });
     } else if (result.created) {

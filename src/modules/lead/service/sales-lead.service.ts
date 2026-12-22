@@ -114,7 +114,7 @@ export class SalesLeadService {
   async changeStage(managerId: number, leadId: number, dto: ChangeSalesStageDto) {
     const result = await this.repo.changeStage(leadId, managerId, dto);
     if (result.changed) {
-      this.realtime.emitLeadUpdated(managerId, { id: leadId });
+      this.realtime.emitLeadUpdated(managerId, { id: leadId }, result.queueChanged);
       for (const call of result.cancelledExpertCalls) this.realtime.emitExpertCallRemoved(call.expertUserId, call.id);
       if (result.lead.assignedExpertUserId) this.realtime.emitExpertLeadUpdated(result.lead.assignedExpertUserId, leadId);
     }
@@ -151,7 +151,7 @@ export class SalesLeadService {
     const scheduledFor = this.parseCallbackTime(dto.scheduledFor, !dto.requestId);
     const result = await this.repo.createCallback(leadId, managerId, scheduledFor, dto.comment?.trim(), dto.reason, dto.requestId);
     if (result.notification) await this.notifications.schedule();
-    this.realtime.emitLeadUpdated(managerId, result.lead);
+    this.realtime.emitLeadUpdated(managerId, result.lead, result.queueChanged);
     if (result.lead.assignedExpertUserId) this.realtime.emitExpertLeadUpdated(result.lead.assignedExpertUserId, leadId);
     return { lead: result.lead, callback: result.callback };
   }
@@ -169,7 +169,7 @@ export class SalesLeadService {
     if (result.kind === "not_found") throw new NotFoundException("Lead callback not found");
     if (result.kind === "not_editable") throw new ConflictException("A completed or cancelled callback cannot be changed");
     if (result.notification) await this.notifications.schedule();
-    this.realtime.emitLeadUpdated(managerId, result.lead);
+    this.realtime.emitLeadUpdated(managerId, result.lead, result.queueChanged);
     if (result.lead.assignedExpertUserId) this.realtime.emitExpertLeadUpdated(result.lead.assignedExpertUserId, leadId);
     return { lead: result.lead, callback: result.callback };
   }
@@ -181,7 +181,7 @@ export class SalesLeadService {
     for (const call of result.cancelledExpertCalls) {
       this.realtime.emitExpertCallRemoved(call.expertUserId, call.id);
     }
-    this.realtime.emitLeadUpdated(managerId, result.lead);
+    this.realtime.emitLeadUpdated(managerId, result.lead, result.queueChanged);
     if (result.lead.assignedExpertUserId) this.realtime.emitExpertLeadUpdated(result.lead.assignedExpertUserId, leadId);
     return result.lead;
   }

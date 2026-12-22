@@ -30,28 +30,15 @@ export function questionnaireCity() {
 export const cityAnswerJoin = () => Prisma.sql`CROSS JOIN LATERAL (SELECT ${snapshotAnswer(CITY_ANSWER_JSON_PATH)} AS city) AS answers`;
 
 /** City buckets and list pages must use the same filter and visibility rules. */
-export function matchingSalesLeads(query: SalesLeadFiltersDto, cities = false, readAll = false) {
+export function matchingSalesLeads(query: SalesLeadFiltersDto, managerId: number, readAll: boolean, cities = false) {
   const withCity = cities || !!query.city;
   const conditions = [Prisma.sql`lead."deletedAt" IS NULL`];
-  const fullCard = readAll ? Prisma.sql`true` : Prisma.sql`lead."assignedSalesManagerId" IS NOT NULL`;
-  if (withCity || query.branchCode || query.contactChannel || (query.status && query.status !== "NEW")) {
-    conditions.push(fullCard);
-  } else {
-    conditions.push(Prisma.sql`(${fullCard} OR (
-      lead."assignedSalesManagerId" IS NULL AND lead.status = 'NEW'
-      AND lead."inquiryType" IS DISTINCT FROM 'SCHOOL_BASE' AND lead."salesStage" IS DISTINCT FROM 'SCHOOL_BASE'
-    ))`);
-  }
+  const fullCard = readAll ? Prisma.sql`true` : Prisma.sql`lead."assignedSalesManagerId" = ${managerId}`;
+  const queue = Prisma.sql`(lead."salesStage" = 'UNPROCESSED' OR (lead."salesStage" IS NULL AND lead."assignedSalesManagerId" IS NULL AND lead.status = 'NEW' AND lead."inquiryType" IS DISTINCT FROM 'SCHOOL_BASE'))`;
+  conditions.push(withCity || query.branchCode || query.contactChannel ? fullCard : Prisma.sql`(${fullCard} OR ${queue})`);
   if (query.status) conditions.push(Prisma.sql`lead.status = ${query.status}::"LeadStatus"`);
-  if (query.salesStage === "UNPROCESSED") {
-    conditions.push(
-      readAll
-        ? Prisma.sql`(lead."salesStage" = 'UNPROCESSED' OR (lead."salesStage" IS NULL AND lead."assignedSalesManagerId" IS NULL AND lead.status = 'NEW' AND lead."inquiryType" IS DISTINCT FROM 'SCHOOL_BASE'))`
-        : Prisma.sql`(lead."assignedSalesManagerId" IS NULL OR lead."salesStage" = 'UNPROCESSED')`,
-    );
-  } else if (query.salesStage) {
-    conditions.push(fullCard, Prisma.sql`lead."salesStage" = ${query.salesStage}::"SalesStage"`);
-  }
+  if (query.salesStage === "UNPROCESSED") conditions.push(queue);
+  else if (query.salesStage) conditions.push(Prisma.sql`lead."salesStage" = ${query.salesStage}::"SalesStage"`);
   if (query.branchCode) conditions.push(Prisma.sql`lead."branchCode" = ${query.branchCode}`);
   if (query.source) conditions.push(Prisma.sql`COALESCE(lead."sourceId", lead."originSourceId") = (SELECT id FROM public."LeadSource" WHERE code = ${query.source})`);
   if (query.contactChannel) conditions.push(Prisma.sql`lead."contactChannel" = ${query.contactChannel}::"LeadContactChannel"`);

@@ -44,8 +44,18 @@ describe("LeadRealtimeGateway connection authorization", () => {
 
     realtime.emitLeadCreated(lead);
 
-    expect(to).toHaveBeenCalledWith("sales:unassigned");
+    expect(to).toHaveBeenCalledWith(["sales:unassigned", "sales:all-deals"]);
     expect(emit).toHaveBeenCalledWith("lead.created", { id: 42 });
+  });
+
+  it("sends owned-deal invalidations only to the owner and authorized board observers", () => {
+    const emit = jest.fn();
+    const to = jest.fn().mockReturnValue({ emit });
+    const realtime = new LeadRealtimeGateway(jwt, prisma);
+    Object.assign(realtime, { server: { to } });
+    realtime.emitLeadUpdated(17, { id: 42 });
+    expect(to.mock.calls).toEqual([[["sales:user:17", "sales:all-deals"]], [["sales:user:17", "sales:all-deals"]]]);
+    expect(emit).toHaveBeenCalledWith("lead.updated", { id: 42 });
   });
 
   it("publishes Wazzup notifications to the recipient's Sales rooms only", () => {

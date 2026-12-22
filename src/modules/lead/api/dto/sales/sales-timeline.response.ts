@@ -7,7 +7,12 @@ const str: Schema = { type: "string" },
   integer: Schema = { type: "integer" },
   date: Schema = { type: "string", format: "date-time" };
 const nullable = (s: Schema): Schema => ({ ...s, nullable: true });
-const object = (properties: Record<string, Schema>, required = Object.keys(properties)): Schema => ({ type: "object", properties, required, additionalProperties: false });
+const object = (properties: Record<string, Schema>, required = Object.keys(properties)): Schema => ({
+  type: "object",
+  properties,
+  ...(required.length ? { required } : {}),
+  additionalProperties: false,
+});
 const user = object({ id: integer, firstname: str, lastname: str });
 const task = object({
   id: integer,
@@ -32,8 +37,8 @@ const callback = object({
 });
 const consultation = object({
   id: integer,
-  startTime: date,
-  endTime: date,
+  startTime: nullable(date),
+  endTime: nullable(date),
   status: str,
   format: str,
   comment: nullable(str),
@@ -57,7 +62,7 @@ const event = (types: string[], data: Schema): Schema =>
     occurredAt: date,
     actor,
     activityId: nullable(integer),
-    entityId: { nullable: true, oneOf: [integer, str] },
+    entityId: { oneOf: [nullable(integer), str] },
     pinnedAt: { ...nullable(date), description: "Supported only for existing LeadActivity entries. Use activityId with the existing pin endpoint." },
     data,
   });
@@ -109,6 +114,11 @@ const variants: Schema[] = [
     object(
       {
         consultation: nullable(consultation),
+        startTime: date,
+        endTime: date,
+        previousStartTime: date,
+        previousEndTime: date,
+        replacesCallId: nullable(integer),
         reason: str,
         comment: nullable(str),
         revision: integer,
@@ -150,7 +160,7 @@ const variants: Schema[] = [
   ...Object.entries({
     LEAD_CREATED: object({ source: str }, []),
     LEAD_ACCEPTED: object({ managerId: integer, manager: nullable(user), salesStage: str }, []),
-    LEAD_SALES_STAGE_CHANGED: object({ from: nullable(str), to: str, reason: nullable(str) }, []),
+    LEAD_SALES_STAGE_CHANGED: object({ from: nullable(str), to: str, reason: nullable(str), callId: integer, consultationDate: date }, []),
     LEAD_RESPONSIBLE_CHANGED: object(
       {
         previousManagerId: integer,

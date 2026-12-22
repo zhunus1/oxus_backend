@@ -17,14 +17,16 @@ export class LeadRepository extends BaseRepository {
           OR: [
             { code: SALES_MANAGER_ROLE, permissions: { some: { code: edit ? LEAD_PERMISSION.MANAGE_OWN : LEAD_PERMISSION.READ_UNASSIGNED, deletedAt: null } } },
             { code: "EXPERT", permissions: { some: { code: LEAD_PERMISSION.RESPOND_EXPERT_CALL, deletedAt: null } } },
-            ...(!edit ? [{ code: { in: [SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE] }, permissions: { some: { code: LEAD_PERMISSION.READ_REPORTS, deletedAt: null } } }] : []),
+            ...(!edit
+              ? [{ code: "ADMIN" }, { code: { in: [SALES_DIRECTOR_ROLE, COMPANY_DIRECTOR_ROLE] }, permissions: { some: { code: LEAD_PERMISSION.READ_REPORTS, deletedAt: null } } }]
+              : []),
           ],
         },
       },
       select: { role: { select: { code: true } } },
     });
     if (!actor) throw new ForbiddenException("Legacy inquiry access denied");
-    if (actor.role.code === SALES_MANAGER_ROLE) return { assignedSalesManagerId: edit ? actorId : { not: null } };
+    if (actor.role.code === SALES_MANAGER_ROLE) return { assignedSalesManagerId: actorId };
     if (actor.role.code === "EXPERT") return { assignedExpertUserId: actorId };
     return {};
   }
